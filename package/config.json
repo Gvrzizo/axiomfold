@@ -1,0 +1,9 @@
+{
+  "label": "AXIOM // FOLD",
+  "label.ch.lang": "公理折叠 AXIOM // FOLD",
+  "icon": "icon.png",
+  "icontop": "icon.png",
+  "launch": "launch.sh",
+  "description": "Non-Euclidean Geometry Puzzle Game & Custom GLES Engine",
+  "description.ch.lang": "非欧几里得几何空间解谜游戏与自研渲染引擎"
+}

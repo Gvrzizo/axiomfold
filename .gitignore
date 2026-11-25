@@ -1,0 +1,22 @@
+# Build & packaging outputs
+build/
+dist/
+.cache/
+
+# Bootstrapped compiler binaries & synthesized link sysroots
+# (Tracked ABI headers & symbol specs live in toolchains/tg4040-abi/)
+toolchains/zig-*
+sysroots
+
+# Python / OS / IDE artifacts
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+.idea/
+compile_commands.json
+
+# Runtime captures & keys
+*.pem
+*.key
+.env

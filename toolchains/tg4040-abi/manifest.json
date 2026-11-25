@@ -1,0 +1,42 @@
+{
+  "target": "TG4040 (TrimUI Brick Pro) firmware 1.1.2, AArch64 glibc 2.33",
+  "zigVersion": "0.14.1",
+  "targetTriple": "aarch64-linux-gnu.2.33",
+  "zigArchives": {
+    "linux-x86_64": {
+      "url": "https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz",
+      "sha256": "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+    },
+    "macos-aarch64": {
+      "url": "https://ziglang.org/download/0.14.1/zig-aarch64-macos-0.14.1.tar.xz",
+      "sha256": "39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa"
+    },
+    "windows-x86_64": {
+      "url": "https://ziglang.org/download/0.14.1/zig-x86_64-windows-0.14.1.zip",
+      "sha256": "554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c"
+    }
+  },
+  "libraries": [
+    {
+      "soname": "libEGL.so.1",
+      "linkname": "libEGL.so",
+      "symbolFile": "symbols/libEGL.so.1.json",
+      "functionCount": 34,
+      "objectCount": 0
+    },
+    {
+      "soname": "libGLESv2.so.2",
+      "linkname": "libGLESv2.so",
+      "symbolFile": "symbols/libGLESv2.so.2.json",
+      "functionCount": 358,
+      "objectCount": 0
+    },
+    {
+      "soname": "libSDL2-2.0.so.0",
+      "linkname": "libSDL2.so",
+      "symbolFile": "symbols/libSDL2-2.0.so.0.json",
+      "functionCount": 839,
+      "objectCount": 0
+    }
+  ]
+}

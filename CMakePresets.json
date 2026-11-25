@@ -1,0 +1,75 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "desktop-debug",
+      "displayName": "Desktop Linux Debug (GLES + Unit Tests)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "AXIOM_USE_PKG_CONFIG": "ON",
+        "AXIOM_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "desktop-release",
+      "displayName": "Desktop Linux Release (GLES + Unit Tests)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "AXIOM_USE_PKG_CONFIG": "ON",
+        "AXIOM_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "trimui-release",
+      "displayName": "TrimUI Brick Pro AArch64 Release (Zig 0.14.1, glibc 2.33)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "toolchainFile": "${sourceDir}/cmake/trimui-zig-aarch64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "AXIOM_USE_PKG_CONFIG": "OFF",
+        "AXIOM_BUILD_TESTS": "OFF",
+        "TRIMUI_SYSROOT": "${sourceDir}/sysroots/tg4040-device"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "desktop-debug",
+      "configurePreset": "desktop-debug"
+    },
+    {
+      "name": "desktop-release",
+      "configurePreset": "desktop-release"
+    },
+    {
+      "name": "trimui-release",
+      "configurePreset": "trimui-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "desktop-debug",
+      "configurePreset": "desktop-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "desktop-release",
+      "configurePreset": "desktop-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
