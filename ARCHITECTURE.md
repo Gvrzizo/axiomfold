@@ -1,6 +1,6 @@
 # AXIOM // FOLD · 图形引擎架构与模块工程规范
 
-本文档确立 **`AxiomEngine`** 自研非欧几里得图形引擎与 **《AXIOM // FOLD》** 游戏层的完整工程边界、数据结构契约、PowerVR GE8300 硬件级优化准则及双人并行开发分工。配套学术推导见 [RESEARCH.md](RESEARCH.md)，玩法与关卡设计见 [GAME_DESIGN.md](GAME_DESIGN.md)。
+本文档确立 **`AxiomEngine`** 自研非欧几里得图形引擎与 **《AXIOM // FOLD》** 游戏层的完整工程边界、数据结构契约、PowerVR GE8300 硬件级优化准则及渐进式里程碑路线。配套学术推导见 [RESEARCH.md](RESEARCH.md)，玩法与关卡设计见 [GAME_DESIGN.md](GAME_DESIGN.md)。
 
 ---
 
@@ -61,7 +61,7 @@ AXIOMFOLD/
 
 ## 3. 核心数据结构契约（C++17 权威定义）
 
-以下契约是引擎各模块与双人协作的锚点，所有空间计算围绕它们展开：
+以下契约是引擎各模块间解耦通信的锚点，所有空间计算围绕它们展开：
 
 ```cpp
 namespace axiom {
@@ -156,13 +156,13 @@ while (running) {
 
 ---
 
-## 6. 双人 + AI Agent 零冲突并行开发切分
+## 6. 效果驱动的渐进式演进里程碑（M0 – M3）
 
-针对本组 **2 名开发者（均配备 AI 编程助手）** 的高频并行协作，按头文件与目录严格划定所有权，避免同一文件并发修改冲突：
+遵循“由具体游戏奇观驱动引擎能力生长”的迭代路径，分为四个可独立验证的里程碑：
 
-| 开发者 | 独占负责目录 | 核心交付里程碑 |
+| 里程碑 | 引擎核心能力交付 | 游戏与造物台可玩验证闭环 |
 | :--- | :--- | :--- |
-| **开发者 A（渲染内核、非欧数学与工具链）** | `engine/platform/`<br/>`engine/math/`<br/>`engine/render/`<br/>`assets/shaders/`<br/>`cmake/` & `scripts/` | **M0**：双端工具链与 Cayley-Klein 数学核单元测试<br/>**M1**：GLES3/2 基础渲染器、程序化度规网格材质、跨门 Blinn-Phong 光照与 Shadow Map<br/>**M2**：Single-FBO Stencil 递归传送门（含缩放、镜像 `CW/CCW` 翻转与 Portal Pocket）<br/>**M3**：$K \in [-1, +1]$ 连续曲率光栅管线、$\mathbb{S}^3$ 对跖环视通道与掌机 60 FPS 压测 |
-| **开发者 B（几何建模、空间物理、解谜机制与造物台）** | `engine/geometry/`<br/>`engine/io/`<br/>`engine/world/`<br/>`engine/spatial/`<br/>`game/*` | **M0**：`WorldState` 数据结构、6 类基本体素建模器与手写 OBJ+MTL 双向导入导出器<br/>**M1**：墙-门-窗拓扑开洞器 `ArchBuilder`、NURBS 曲面求值器、Orbit/FPS 双相机与截图系统<br/>**M2**：跨门测地线射线检测、扫掠胶囊体碰撞、强迫透视抓取器与前两幕（序幕+拓扑+手性）关卡<br/>**M3**：曲率调谐器、测地线激光机关、第三/四幕关卡拼装与「公理造物台」内嵌编辑 UI |
-
-> **协作汇合接口**：双方仅在 `engine/world/WorldState.h`（只增字段不删改语义）与 `apps/axiom_fold/main.cpp` 交汇。每次合并前必须同时通过桌面单元测试 `ctest --preset desktop-debug` 与掌机交叉编译 `cmake --build --preset trimui-release`。
+| **M0（已就绪）** | 便携双端构建链（桌面 GLES + TG4040 AArch64 链接桩）、无奇点 Cayley-Klein 4D 数学核与不变量测试集 | 桌面与掌机打包部署链路闭环 |
+| **M1** | `WorldState`、6 类基本体素、墙-门-窗开洞器 `ArchBuilder`、手写 OBJ+MTL 双向编解码、基础 GLES 程序化度规网格材质与单层 Stencil Portal | **序幕第 0-1 / 0-2 关可玩**：实现视网膜锁死强迫透视抓取、隔窗取碑架桥、Orbit/FPS 相机切换与实机截图 |
+| **M2** | 多层 Single-FBO Stencil+Scissor+Oblique 递归门（含 $\text{Sim}(3)$ 缩放、莫比乌斯 `CW/CCW` 手性翻转、Portal Pocket）、跨门扫掠胶囊体碰撞、跨门虚拟光源与 Shadow Map | **第一幕 & 第二幕全部可玩**：五象限方柱、视线坍缩窗、无尽环面天井、阿基米德套娃与莫比乌斯左手钥匙走廊 |
+| **M3** | $K \in [-1, +1]$ 连续曲率光栅管线、测地线自动细分、$\mathbb{S}^3$ 对跖环视双通道、CPU 测地线激光、NURBS 穹顶求值器与多帧动画回放 | **第三幕 & 第四幕合龙 + 内置「公理造物台」完备**：双曲平行光分束、双曲指数巨人、超球看见后背开炮、终局五公设圣殿与掌机 60 FPS 压测 |

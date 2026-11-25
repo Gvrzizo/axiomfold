@@ -1,6 +1,6 @@
-# AGENTS.md · 双人与 AI 协同开发宪章
+# AGENTS.md · 协同开发宪章
 
-本仓库由 **2 名开发者及其 AI 编程助手**协同开发，目标平台为 **TrimUI Brick Pro（Allwinner A133P + PowerVR Rogue GE8300，`1024×768@60Hz`）** 与 **Linux 桌面开发端**。任何进入本仓库工作的开发者或 AI Agent 在修改代码前必须通读并遵守以下硬性规范。
+本仓库采用人机协同方式开发，目标平台为 **TrimUI Brick Pro（Allwinner A133P + PowerVR Rogue GE8300，`1024×768@60Hz`）** 与 **Linux 桌面开发端**。任何进入本仓库工作的开发者或 AI Agent 在修改代码前必须通读并遵守以下硬性规范。
 
 ---
 
@@ -8,7 +8,7 @@
 
 动手编码前，先核对对应规范文档，切勿凭空臆造接口或数学符号：
 
-- **引擎模块边界、核心数据结构与双人分工**：[ARCHITECTURE.md](ARCHITECTURE.md)
+- **引擎模块边界、核心数据结构与里程碑演进**：[ARCHITECTURE.md](ARCHITECTURE.md)
 - **核心数学公式、论文对应章节与算法实现细节**：[RESEARCH.md](RESEARCH.md)
 - **五大解谜机制、12 关蓝图、掌机键位与造物台交互**：[GAME_DESIGN.md](GAME_DESIGN.md)
 
@@ -32,11 +32,10 @@
 
 ---
 
-## 3. 模块所有权与防冲突规则
+## 3. 模块解耦与接口变更准则
 
-- **开发者 A 领地**：`engine/platform/`、`engine/math/`、`engine/render/`、`assets/shaders/`、`cmake/`、`scripts/`。
-- **开发者 B 领地**：`engine/geometry/`、`engine/io/`、`engine/world/`、`engine/spatial/`、`game/`。
-- 如需修改跨领地公共接口（主要是 `engine/world/WorldState.h` 或 `engine/math/CayleyKlein.h`），优先只做向后兼容的增量扩展，并补齐 `tests/` 下的纯 CPU 单元测试。
+- 严格遵守单向依赖有向无环图：**`apps → game → engine`**，以及 `engine` 内部的 **`render / spatial → world → geometry / io → math → platform`**，禁止反向包含头文件或跨层直接操作 OpenGL 状态。
+- 修改核心公共数据结构契约（如 `engine/world/WorldState.h` 或 `engine/math/CayleyKlein.h`）时，优先保持向后兼容的增量扩展，并同步补齐 `tests/` 下的纯 CPU 确定性单元测试。
 
 ---
 

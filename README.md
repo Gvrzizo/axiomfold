@@ -9,13 +9,13 @@
 ## 核心文档导航
 
 - **[GAME_DESIGN.md](GAME_DESIGN.md)** —— 五大标志性解谜机制、序幕+四幕共 12 关详细关卡蓝图、掌机操控与「公理造物台」交互设计、5 分钟答辩黄金演示动线。
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** —— 引擎分层架构、C++17 核心数据结构契约、PowerVR GE8300 七条 TBDR 硬件优化红线、双人零冲突并行分工。
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** —— 引擎分层架构、C++17 核心数据结构契约、PowerVR GE8300 七条 TBDR 硬件优化红线、里程碑演进路线。
 - **[RESEARCH.md](RESEARCH.md)** —— 核心学术论文（Weeks 2002、Kim et al. SIGGRAPH 2022、Lengyel 2005、Szirmay-Kalos 2022、Gunn 2011、Kopczyński 2022 等）精确到章节与公式的落地指南。
-- **[AGENTS.md](AGENTS.md)** —— 双人团队 + AI Agent 协同开发规范、构建验证清单与 Git 签名约定。
+- **[AGENTS.md](AGENTS.md)** —— 人机协同开发规范、构建验证清单与 Git 签名约定。
 
 ---
 
-## 快速上手（双人协作零配置开箱）
+## 快速上手（团队协作零配置开箱）
 
 仓库内已包含面向 TrimUI Brick Pro（TG4040 固件 `1.1.2`，`aarch64-linux-gnu.2.33`）的全套开源头文件与精确导出符号表，无需连接真机即可在任意组员电脑上完成桌面开发与 AArch64 交叉编译校验。
 
