@@ -1,0 +1,19 @@
+# AXIOM // FOLD Pedestal Materials
+
+newmtl basalt_dark
+Ka 0.08 0.09 0.11
+Kd 0.18 0.20 0.24
+Ks 0.30 0.32 0.35
+Ke 0.00 0.00 0.00
+Ns 48.0
+d 1.0
+illum 2
+
+newmtl ivory_plaster
+Ka 0.16 0.17 0.19
+Kd 0.86 0.88 0.91
+Ks 0.15 0.16 0.18
+Ke 0.00 0.00 0.00
+Ns 24.0
+d 1.0
+illum 2

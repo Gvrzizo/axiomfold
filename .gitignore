@@ -16,7 +16,9 @@ __pycache__/
 .idea/
 compile_commands.json
 
-# Runtime captures & keys
+# Runtime captures, exports & keys
+screenshots/
+exports/
 *.pem
 *.key
 .env

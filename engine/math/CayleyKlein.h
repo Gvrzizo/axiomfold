@@ -14,9 +14,29 @@ struct Vec3d {
     constexpr Vec3d() = default;
     constexpr Vec3d(double x_, double y_, double z_) : x(x_), y(y_), z(z_) {}
 
+    Vec3d operator-() const { return {-x, -y, -z}; }
     Vec3d operator+(const Vec3d& r) const { return {x + r.x, y + r.y, z + r.z}; }
     Vec3d operator-(const Vec3d& r) const { return {x - r.x, y - r.y, z - r.z}; }
     Vec3d operator*(double s) const { return {x * s, y * s, z * s}; }
+    Vec3d operator/(double s) const { return {x / s, y / s, z / s}; }
+    Vec3d& operator+=(const Vec3d& r) {
+        x += r.x;
+        y += r.y;
+        z += r.z;
+        return *this;
+    }
+    Vec3d& operator-=(const Vec3d& r) {
+        x -= r.x;
+        y -= r.y;
+        z -= r.z;
+        return *this;
+    }
+    Vec3d& operator*=(double s) {
+        x *= s;
+        y *= s;
+        z *= s;
+        return *this;
+    }
 
     double dot(const Vec3d& r) const { return x * r.x + y * r.y + z * r.z; }
     Vec3d cross(const Vec3d& r) const {
@@ -40,6 +60,9 @@ struct Vec4d {
     constexpr Vec4d(double x_, double y_, double z_, double w_) : x(x_), y(y_), z(z_), w(w_) {}
 
     Vec3d xyz() const { return {x, y, z}; }
+    Vec4d operator+(const Vec4d& r) const { return {x + r.x, y + r.y, z + r.z, w + r.w}; }
+    Vec4d operator-(const Vec4d& r) const { return {x - r.x, y - r.y, z - r.z, w - r.w}; }
+    Vec4d operator*(double s) const { return {x * s, y * s, z * s, w * s}; }
     double dotEuclidean(const Vec4d& r) const { return x * r.x + y * r.y + z * r.z + w * r.w; }
 };
 

@@ -33,29 +33,71 @@ else()
 endif()
 
 add_library(axiom_engine STATIC
+    engine/platform/Platform.cpp
     engine/math/CayleyKlein.cpp
+    engine/math/LinearAlgebra.cpp
+    engine/geometry/MeshData.cpp
+    engine/geometry/Primitives.cpp
+    engine/geometry/ArchBuilder.cpp
+    engine/io/ObjCodec.cpp
+    engine/io/Screenshot.cpp
+    engine/world/WorldState.cpp
+    engine/spatial/GeodesicRay.cpp
+    engine/spatial/PortalSweep.cpp
+    engine/render/PortalPass.cpp
+    engine/render/GlesRenderer.cpp
 )
 target_include_directories(axiom_engine PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 target_compile_options(axiom_engine PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(axiom_engine PRIVATE
+    ${AXIOM_SDL2_TARGET}
+    ${AXIOM_GLES_TARGET}
+)
+
+add_library(axiom_game STATIC
+    game/player/PlayerController.cpp
+    game/mechanics/PerspectiveGrab.cpp
+    game/workshop/ArchitectOverlay.cpp
+    game/levels/PrologueLevels.cpp
+)
+target_include_directories(axiom_game PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_compile_options(axiom_game PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(axiom_game PUBLIC axiom_engine)
 
 add_executable(axiomfold
     apps/axiom_fold/main.cpp
 )
 target_compile_options(axiomfold PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(axiomfold PRIVATE
+    axiom_game
     axiom_engine
-    ${AXIOM_SDL2_TARGET}
-    ${AXIOM_GLES_TARGET}
 )
 
 if(AXIOM_BUILD_TESTS)
     enable_testing()
+
     add_executable(test_cayley_klein
         tests/test_cayley_klein.cpp
     )
     target_compile_options(test_cayley_klein PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(test_cayley_klein PRIVATE axiom_engine)
     add_test(NAME CayleyKleinInvariants COMMAND test_cayley_klein)
+
+    add_executable(test_geometry_and_io
+        tests/test_geometry_and_io.cpp
+    )
+    target_compile_options(test_geometry_and_io PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_geometry_and_io PRIVATE axiom_engine)
+    add_test(NAME GeometryAndIoM1 COMMAND test_geometry_and_io)
+
+    add_executable(test_world_and_gameplay
+        tests/test_world_and_gameplay.cpp
+    )
+    target_compile_options(test_world_and_gameplay PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_world_and_gameplay PRIVATE axiom_game axiom_engine)
+    add_test(NAME WorldAndGameplayM1 COMMAND test_world_and_gameplay)
 endif()
