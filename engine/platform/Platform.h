@@ -30,7 +30,8 @@ struct InputState {
     bool mouseRightDown = false;
     bool mouseMiddleDown = false;
     bool shiftDown = false;
-    float zoomDelta = 0.0f; // >0 zoom in / +curvature, <0 zoom out / -curvature
+    float zoomDelta = 0.0f; // Wheel detents. Positive pushes cargo away, or zooms in in Orbit.
+    float zoomAxis = 0.0f;  // Continuous Q/E and triggers, integrated by simulation time.
 
     // Object manipulation rotation (D-pad / Arrow keys / Z,C).
     float rotateYawInput = 0.0f;
@@ -53,6 +54,7 @@ struct InputState {
     bool exportObjPressed = false;        // O / F9
     bool toggleWireframePressed = false;  // F3 / V
     bool resetLevelPressed = false;       // R / SELECT+Y
+    bool undoPressed = false;             // Backspace / SELECT+B
 
     int requestedLevelIndex = -1; // 0 for Act 0-1, 1 for Act 0-2
     bool nextLevelPressed = false;

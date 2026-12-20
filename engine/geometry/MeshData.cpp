@@ -1,8 +1,112 @@
 #include "engine/geometry/MeshData.h"
 
+#include <array>
 #include <cmath>
+#include <map>
 
 namespace axiom::geometry {
+
+MeshData clipMesh(const MeshData& mesh, const math::Vec4d& plane) {
+    // Sutherland-Hodgman on each triangle. A plane can leave at most four
+    // corners. Interpolate from the positive end on both incident triangles
+    // so a common cut edge has bit-identical positions after rounding.
+    MeshData out;
+    out.vertices.reserve(mesh.indices.size());
+    out.indices.reserve(mesh.indices.size());
+    auto distance = [&](math::Vec3f v) {
+        return v.x * plane.x + v.y * plane.y + v.z * plane.z + plane.w;
+    };
+    auto intersect = [](const Vertex& a, const Vertex& b, double da, double db) {
+        const auto t = da / (da - db);
+        const auto u = static_cast<float>(t);
+        Vertex v;
+        v.position = math::Vec3f::fromDouble(a.position.toDouble() * (1 - t) + b.position.toDouble() * t);
+        v.normal = (a.normal * (1 - u) + b.normal * u).normalized();
+        const auto lerp = [u](float x, float y) { return x * (1 - u) + y * u; };
+        v.tangent = {lerp(a.tangent.x, b.tangent.x), lerp(a.tangent.y, b.tangent.y),
+                     lerp(a.tangent.z, b.tangent.z), lerp(a.tangent.w, b.tangent.w)};
+        v.uv = a.uv * (1 - u) + b.uv * u;
+        v.cavityAO = a.cavityAO * (1 - u) + b.cavityAO * u;
+        return v;
+    };
+    auto clipRange = [&](size_t first, size_t end) {
+        for (size_t i = first; i + 2 < end; i += 3) {
+            if (mesh.indices[i] >= mesh.vertices.size() || mesh.indices[i+1] >= mesh.vertices.size() ||
+                mesh.indices[i+2] >= mesh.vertices.size()) continue;
+            const auto base = static_cast<uint32_t>(out.vertices.size());
+            for (int j = 0; j < 3; ++j) {
+                const Vertex& a = mesh.vertices[mesh.indices[i + j]];
+                const Vertex& b = mesh.vertices[mesh.indices[i + (j + 1) % 3]];
+                const double da = distance(a.position), db = distance(b.position);
+                if (da >= 0) out.vertices.push_back(a);
+                if (da > 0 && db < 0) out.vertices.push_back(intersect(a, b, da, db));
+                if (db > 0 && da < 0) out.vertices.push_back(intersect(b, a, db, da));
+            }
+            if (out.vertices.size() < base + 3) {
+                out.vertices.resize(base);
+                continue;
+            }
+            for (uint32_t k = base + 2; k < out.vertices.size(); ++k)
+                out.indices.insert(out.indices.end(), {base, k - 1, k});
+        }
+    };
+    if (mesh.subMeshes.empty()) {
+        clipRange(0, mesh.indices.size());
+    } else {
+        for (const auto& part : mesh.subMeshes) {
+            const auto start = static_cast<uint32_t>(out.indices.size());
+            clipRange(part.indexOffset, std::min(mesh.indices.size(), size_t(part.indexOffset) + part.indexCount));
+            const auto count = static_cast<uint32_t>(out.indices.size()) - start;
+            if (count) out.subMeshes.push_back({part.name, part.materialName, start, count});
+        }
+    }
+    return out;
+}
+
+std::vector<uint32_t> MeshData::structuralEdges(float minNormalY, float minRadius,
+                                                 std::vector<uint32_t>* faces) const {
+    if (faces) faces->clear();
+    using Point = std::array<float, 3>;
+    struct Edge {
+        uint32_t a, b;
+        math::Vec3f normal;
+        unsigned faces = 1;
+        bool crease = false;
+    };
+    std::map<std::pair<Point, Point>, Edge> edges;
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+        if (indices[i] >= vertices.size() || indices[i + 1] >= vertices.size() ||
+            indices[i + 2] >= vertices.size()) continue;
+        const auto& p = vertices[indices[i]].position;
+        const auto u = vertices[indices[i+1]].position - p, v = vertices[indices[i+2]].position - p;
+        const auto area = u.cross(v);
+        const auto normal = area.normalized();
+        if (normal.lengthSq() < 0.5f || normal.y < minNormalY) continue;
+        if (minRadius > 0 && area.length() < minRadius * (u.length()+v.length()+(u-v).length())) continue;
+        if (faces) faces->insert(faces->end(), indices.begin()+i, indices.begin()+i+3);
+        for (int j = 0; j < 3; ++j) {
+            const auto a = indices[i+j], b = indices[i+(j+1)%3];
+            const auto& v = vertices[a].position;
+            const auto& w = vertices[b].position;
+            Point vKey{v.x,v.y,v.z}, wKey{w.x,w.y,w.z};
+            if (wKey < vKey) std::swap(vKey,wKey);
+            auto [it, first] = edges.try_emplace({vKey,wKey}, Edge{a,b,normal});
+            if (!first) {
+                ++it->second.faces;
+                it->second.crease |= it->second.normal.dot(normal) < 0.90f;
+            }
+        }
+    }
+    std::vector<uint32_t> lines;
+    for (const auto& entry : edges) {
+        const Edge& edge = entry.second;
+        if (edge.faces == 1 || edge.crease) {
+            lines.push_back(edge.a);
+            lines.push_back(edge.b);
+        }
+    }
+    return lines;
+}
 
 math::AABB MeshData::computeBounds() const {
     math::AABB box{};
@@ -103,7 +207,14 @@ void MeshData::append(
     const math::Vec3d c2 = transform.col(2).xyz();
     const bool flipWinding = (c0.dot(c1.cross(c2)) < 0.0);
 
-    vertices.reserve(vertices.size() + other.vertices.size());
+    // A railing or a tiled floor is assembled one small part at a time.
+    // Reserving exactly the new size copies the whole mesh on every append.
+    const auto grow = [](auto& buffer, size_t count) {
+        const auto needed = buffer.size() + count;
+        if (needed > buffer.capacity())
+            buffer.reserve(std::max(needed, buffer.size() + buffer.size()/2));
+    };
+    grow(vertices, other.vertices.size());
     for (const Vertex& src : other.vertices) {
         Vertex dst = src;
         const math::Vec4d p4 = transform * math::Vec4d{src.position.x, src.position.y, src.position.z, 1.0};
@@ -127,7 +238,7 @@ void MeshData::append(
         vertices.push_back(dst);
     }
 
-    indices.reserve(indices.size() + other.indices.size());
+    grow(indices, other.indices.size());
     for (size_t i = 0; i + 2 < other.indices.size(); i += 3) {
         const uint32_t i0 = baseVertex + other.indices[i + 0];
         const uint32_t i1 = baseVertex + other.indices[i + 1];

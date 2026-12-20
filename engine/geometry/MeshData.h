@@ -31,6 +31,11 @@ struct MeshData {
     bool empty() const { return vertices.empty() || indices.empty(); }
     size_t triangleCount() const { return indices.size() / 3; }
 
+    // Boundary and hard-fold edges, welded across per-face UV/normal seams.
+    // Optional drafting filters operate on actual triangle normals and
+    // inscribed radii. The returned faces can be used for a matching wash.
+    std::vector<uint32_t> structuralEdges(float minNormalY = -1.01f, float minRadius = 0,
+                                          std::vector<uint32_t>* faces = nullptr) const;
     math::AABB computeBounds() const;
 
     // Recomputes smooth/area-weighted normals (when needed) and orthonormal tangents.
@@ -45,5 +50,9 @@ struct MeshData {
         const std::string& materialNameOverride = ""
     );
 };
+
+// Keep dot(plane, [position,1]) >= 0 in mesh space. No cap at the cut:
+// the complementary surface continues in the adjacent cell.
+MeshData clipMesh(const MeshData& mesh, const math::Vec4d& plane);
 
 } // namespace axiom::geometry

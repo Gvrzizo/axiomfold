@@ -1,0 +1,6 @@
+#pragma once
+
+namespace axiom::render {
+inline constexpr char kFallbackLitVert300[] = R"glsl(@LIT_VERTEX@)glsl";
+inline constexpr char kFallbackLitFrag300[] = R"glsl(@LIT_FRAGMENT@)glsl";
+}

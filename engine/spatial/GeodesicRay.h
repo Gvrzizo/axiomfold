@@ -9,12 +9,15 @@ struct RayQueryOptions {
     int maxPortalHops = 4;
     EntityId ignoreEntity = INVALID_ID;
     bool onlyCollidableOrGrabbable = true;
+    EntityId ignoreEntity2 = INVALID_ID; // Second side of a straddling object, if present.
 };
 
 struct GeodesicRayHit {
     bool hit = false;
     EntityId entityId = INVALID_ID;
-    CellId hitCell = 0;
+    // First surface, or endpoint at maxDistance on an unobstructed ray.
+    // INVALID_ID if a traversal limit or invalid query prevented reaching either.
+    CellId hitCell = INVALID_ID;
     double totalDistance = 0.0; // Apparent metric arc-length from ray origin
     int portalHops = 0;
     double cumulativeScale = 1.0; // Product of scaleRatio across traversed portals
@@ -27,6 +30,8 @@ struct GeodesicRayHit {
     Mat4d startFromHitCell = Mat4d::identity();
     // Maps coordinates/frames in `startCell` into `hitCell` across the traversed portal chain.
     Mat4d hitCellFromStart = Mat4d::identity();
+    // An ordered path distinguishes two views even when their endpoint cells coincide.
+    std::vector<PortalId> portalPath;
 };
 
 class GeodesicRay {

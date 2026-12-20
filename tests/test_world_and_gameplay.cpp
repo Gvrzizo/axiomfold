@@ -1,4 +1,6 @@
-#include "engine/render/PortalPass.h"
+#include "engine/geometry/Primitives.h"
+#include "engine/render/GlesRenderer.h"
+#include "engine/render/SunShadow.h"
 #include "engine/spatial/GeodesicRay.h"
 #include "engine/world/WorldState.h"
 #include "game/levels/PrologueLevels.h"
@@ -27,6 +29,64 @@ void checkNear(const char* name, double actual, double expected, double tol = 1e
         std::fprintf(stderr, "[FAIL] %s: actual=%.9f expected=%.9f\n", name, actual, expected);
         ++g_failures;
     }
+}
+
+void testDaylightProjectionAndClip() {
+    WorldState world;
+    auto& cell = world.cells.emplace_back();
+    Entity e;
+    checkTrue("Old cells and entities opt out of daylight and interaction tints",
+              !cell.daylight && !cell.sunShadowSize && e.feedback == InteractionFeedback::None);
+    cell.daylight = true;
+    cell.sunShadowSize = 512;
+    e.meshId = world.addMesh("stone", geometry::Primitives::makeBox());
+    e.pose.frame = math::translation({4, 2, -7}) * math::rotationY(0.54);
+    e.localScale = {1, 2, 4};
+    world.addEntity(e);
+    e.pose.frame = math::translation({140, 0, 0});
+    e.backdrop = true;
+    world.addEntity(e);
+    e.backdrop = false;
+    e.castsSunShadow = false;
+    world.addEntity(e);
+
+    std::vector<render::SunCaster> casters, fresh;
+    render::collectSunCasters(world, cell, casters);
+    checkTrue("Only static foreground geometry determines sunlight bounds", casters.size() == 1);
+    if (casters.empty()) return;
+    for (Vec3f dir : {cell.sunDirection, Vec3f{0, 1, 0}, Vec3f{-1, 0, 0}, Vec3f{0, 0, 1}, Vec3f{}}) {
+        cell.sunDirection = dir;
+        const auto light = render::sunDirection(cell);
+        const auto fit = render::fitSunProjection(world, light, casters);
+        const auto towardSun = fit * Vec4d{light.x, light.y, light.z, 0};
+        checkTrue("Sunward movement decreases depth without drifting across the map",
+                  towardSun.z < 0 && std::abs(towardSun.x) + std::abs(towardSun.y) < 1e-8);
+        const auto mvp = fit * casters.front().model;
+        for (const auto& v : world.meshes.front().data.vertices) {
+            const auto q = mvp * Vec4d{v.position.x, v.position.y, v.position.z, 1};
+            checkTrue("Transformed stone fits inside sun map",
+                      std::abs(q.x) < 1 && std::abs(q.y) < 1 && std::abs(q.z) < 1);
+        }
+    }
+    world.entities[0].feedback = InteractionFeedback::Held;
+    world.entities[2].pose.frame(0, 3) += 1;
+    render::collectSunCasters(world, cell, fresh);
+    checkTrue("Moving a non-caster and changing tint preserve the cache", casters == fresh);
+    world.entities[0].pose.frame(0, 3) += 1;
+    render::collectSunCasters(world, cell, fresh);
+    checkTrue("Moving a caster invalidates the cache", casters != fresh);
+    casters = fresh;
+    world.updateMesh(0, geometry::Primitives::makeBox(1, 3, 1));
+    render::collectSunCasters(world, cell, fresh);
+    checkTrue("New mesh generation invalidates the cache", casters != fresh);
+
+    const auto clip = render::ViewClip::scissor({384, 288, 256, 192}, 1024, 768);
+    const math::AABB box{{-0.1f, -0.1f, -0.1f}, {0.1f, 0.1f, 0.1f}};
+    checkTrue("Box completely outside the portal", clip.excludes(box, math::translation({0.39, 0, 0})));
+    checkTrue("Keep boxes touching the scissor", !clip.excludes(box, math::translation({-0.35, 0, 0})));
+    const auto perspective = math::curvedPerspective(0, 1.1, 4.0/3.0, 0.07, 80);
+    checkTrue("Keep box crossing the eye plane", !clip.excludes(box, perspective));
+    checkTrue("Reject box behind the eye", clip.excludes(box, perspective * math::translation({0, 0, 2})));
 }
 
 void testPortalMatricesAndVisibilityPruning() {
@@ -126,7 +186,27 @@ void testPlaythroughAct01AndAct02() {
         checkTrue("Act 0-1 North Wall carved & Stencil Portal activated", levels.isDoorCarved01());
     }
 
-    // Walk forward (+moveY) straight through the newly carved North Wall portal into Cell 1 until Act 0-2 loads!
+    // The exhibit stays solid after taking the arch. Walk into it first, then
+    // sidestep around it and return to the doorway axis using ordinary input.
+    auto walk = [&](float x, float forward, int ticks) {
+        platform::InputState input{};
+        input.moveX = x;
+        input.moveY = forward;
+        for (int i = 0; i < ticks; ++i) {
+            player.step(world, input, 1.0 / 60.0);
+            grab.step(world, player, input, 1.0 / 60.0);
+            levels.step(world, player, grab, 1.0 / 60.0);
+        }
+    };
+    walk(0, 1, 50);
+    const Vec3d atPlinth = player.capsule().pose.frame.col(3).xyz();
+    checkTrue("The central pedestal stops the player at its foot",
+              atPlinth.z > 2.0 && atPlinth.z < 2.6 && atPlinth.y < 0.2);
+    walk(1, 0, 16);
+    walk(0, 1, 35);
+    walk(-1, 0, 16);
+
+    // Walk through the newly carved North Wall portal into Cell 1 until Act 0-2 loads.
     bool transitionedTo02 = false;
     for (int tick = 0; tick < 240; ++tick) {
         platform::InputState walkFwd{};
@@ -140,6 +220,7 @@ void testPlaythroughAct01AndAct02() {
     }
     checkTrue("Walking through carved portal transitions to Act 0-2",
               transitionedTo02 && levels.currentLevel() == game::PrologueLevelId::Act0_2_ThroughTheLookingFrame);
+    if (!transitionedTo02) return;
 
     // =========================================================================
     // PART 2: Complete Act 0-2 ("Through the Looking Frame")
@@ -236,6 +317,7 @@ void testPlaythroughAct01AndAct02() {
 } // namespace
 
 int main() {
+    testDaylightProjectionAndClip();
     testPortalMatricesAndVisibilityPruning();
     testPlaythroughAct01AndAct02();
 

@@ -38,7 +38,7 @@ public:
         const PlayerController& player,
         const PerspectiveGrab& grab,
         const render::RenderStats& renderStats,
-        bool wireframeOn,
+        bool linesOn,
         const std::string& levelTitle,
         const std::string& levelHint,
         int viewportW,

@@ -35,6 +35,10 @@ struct Cell {
     float fogDensity = 0.025f;
     std::vector<PortalId> outgoingPortals;
     std::vector<EntityId> entities;
+    // Opt-in daylight for Euclidean cells. The direction points toward the sun in cell space.
+    bool daylight = false;
+    Vec3f sunDirection{-0.53f, 0.76f, 0.38f};
+    uint32_t sunShadowSize = 0; // 0 disables the static depth map, keeping directional light.
 };
 
 // Authoritative pose of an entity or camera in the piecewise constant-curvature manifold.
@@ -80,6 +84,8 @@ struct Material {
     float specularStrength = 0.22f;
     float shininess = 32.0f;
     bool unlit = false;
+    float horizonRadius = 0.0f; // Optional ocean fade radius from the local XZ origin, in cell units.
+    bool surveyGlass = false;   // Only the visible pane projects the outlines of tread surfaces behind it.
 };
 
 struct PointLight {
@@ -96,7 +102,19 @@ struct MeshResource {
     geometry::MeshData data;
     math::AABB localBounds{};
     uint32_t generation = 1; // Incremented whenever CPU mesh data is dynamically rebuilt
+
+    // Coalescing by material for rendering can put an entire room into
+    // one mesh. Keep small consecutive ranges for spatial queries. No
+    // reordering: contacts and equal-distance hits retain their old order.
+    struct Range {
+        math::AABB bounds;
+        uint32_t first, end; // Index offsets, end exclusive.
+    };
+    std::vector<Range> ranges;
+    void recomputeBounds();
 };
+
+enum class InteractionFeedback { None, Hover, Held, Blocked, Release, Lost };
 
 struct Entity {
     EntityId id = 0;
@@ -112,6 +130,10 @@ struct Entity {
     bool isCeilingShell = false;  // Auto-cutaway roof in Architect Orbit camera
     bool isOuterWallShell = false;// Auto-cutaway back-facing perimeter wall in Architect Orbit camera
     uint32_t gameplayTag = 0;
+    bool castsSunShadow = true; // Exclude moving objects and distant scenery from the static map.
+    bool backdrop = false;      // Distant scenery, excluded from orbit framing and sun shadow bounds.
+    InteractionFeedback feedback = InteractionFeedback::None;
+    float feedbackStrength = 1.0f; // 0..1, including fades controlled by gameplay time.
 
     Mat4d localModelMatrix() const;
 };

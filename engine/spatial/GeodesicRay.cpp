@@ -113,7 +113,7 @@ GeodesicRayHit GeodesicRay::cast(
     const RayQueryOptions& options
 ) {
     GeodesicRayHit result{};
-    if (startCell >= world.cells.size()) {
+    if (startCell >= world.cells.size() || options.maxDistance < 0.0 || !std::isfinite(options.maxDistance)) {
         return result;
     }
 
@@ -134,10 +134,7 @@ GeodesicRayHit GeodesicRay::cast(
         if (currCell >= world.cells.size()) {
             break;
         }
-        const double remainingStartDist = options.maxDistance - accumulatedStartDist;
-        if (remainingStartDist <= 1e-5) {
-            break;
-        }
+        const double remainingStartDist = std::max(0.0, options.maxDistance - accumulatedStartDist);
         const double maxLocalDist = remainingStartDist * cumulativeScale;
 
         // 1. Find closest active outgoing portal hit in `currCell`.
@@ -180,7 +177,7 @@ GeodesicRayHit GeodesicRay::cast(
         Vec3d bestHitNormal{0.0, 1.0, 0.0};
 
         for (EntityId eid : world.cells[currCell].entities) {
-            if (eid == options.ignoreEntity || eid >= world.entities.size()) {
+            if (eid == options.ignoreEntity || eid == options.ignoreEntity2 || eid >= world.entities.size()) {
                 continue;
             }
             const Entity& ent = world.entities[eid];
@@ -219,16 +216,19 @@ GeodesicRayHit GeodesicRay::cast(
             Vec3d closestLocalNormal{};
             bool hitAnyTri = false;
 
-            for (size_t i = 0; i + 2 < indices.size(); i += 3) {
-                const Vec3d v0 = verts[indices[i + 0]].position.toDouble();
-                const Vec3d v1 = verts[indices[i + 1]].position.toDouble();
-                const Vec3d v2 = verts[indices[i + 2]].position.toDouble();
-                double triT = 0.0;
-                Vec3d triN{};
-                if (intersectRayTriangle(localOrig, localDir, v0, v1, v2, triT, triN) && triT < closestModelT) {
-                    closestModelT = triT;
-                    closestLocalNormal = triN;
-                    hitAnyTri = true;
+            for (const auto& range : meshRes.ranges) {
+                if (!intersectRayAabb(localOrig, localDir, range.bounds, closestModelT, boxTMin)) continue;
+                for (size_t i = range.first; i < range.end; i += 3) {
+                    const Vec3d v0 = verts[indices[i + 0]].position.toDouble();
+                    const Vec3d v1 = verts[indices[i + 1]].position.toDouble();
+                    const Vec3d v2 = verts[indices[i + 2]].position.toDouble();
+                    double triT = 0.0;
+                    Vec3d triN{};
+                    if (intersectRayTriangle(localOrig, localDir, v0, v1, v2, triT, triN) && triT < closestModelT) {
+                        closestModelT = triT;
+                        closestLocalNormal = triN;
+                        hitAnyTri = true;
+                    }
                 }
             }
 
@@ -264,12 +264,24 @@ GeodesicRayHit GeodesicRay::cast(
             return result;
         }
 
-        if (hitPortalId == INVALID_ID || hop == options.maxPortalHops) {
+        if (hitPortalId == INVALID_ID) {
+            result.hitCell = currCell;
+            result.hitPointInHitCell = currOrig + currDir * maxLocalDist;
+            result.totalDistance = options.maxDistance;
+            result.portalHops = hop;
+            result.cumulativeScale = cumulativeScale;
+            result.cumulativeParity = cumulativeParity;
+            result.startFromHitCell = startFromCurr;
+            result.hitCellFromStart = currFromStart;
+            return result;
+        }
+        if (hop == options.maxPortalHops) {
             break;
         }
 
         // 3. Traverse `hitPortalId` into `edge.dstCell`.
         const PortalEdge& edge = world.portals[hitPortalId];
+        result.portalPath.push_back(hitPortalId);
         const Vec3d portalHitPoint = currOrig + currDir * bestPortalT;
         accumulatedStartDist += bestPortalT / cumulativeScale;
 
@@ -278,14 +290,17 @@ GeodesicRayHit GeodesicRay::cast(
 
         currCell = edge.dstCell;
         currDir = dstDir4.xyz().normalized();
-        currOrig = dstPos4.xyz() + currDir * 1e-4;
         cumulativeScale *= edge.scaleRatio;
+        // Charge the seam epsilon to the same distance budget as the ray segments.
+        const double seamAdvance = std::min(1e-4, (options.maxDistance - accumulatedStartDist) * cumulativeScale);
+        currOrig = dstPos4.xyz() + currDir * seamAdvance;
+        accumulatedStartDist += seamAdvance / cumulativeScale;
         cumulativeParity *= edge.chiralityFlip;
         startFromCurr = startFromCurr * edge.dstToSrcMatrix;
         currFromStart = edge.srcToDstMatrix * currFromStart;
     }
 
-    return result;
+    return {};
 }
 
 } // namespace axiom::spatial

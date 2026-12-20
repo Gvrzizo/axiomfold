@@ -153,7 +153,7 @@ void ArchitectOverlay::buildHud(
     const PlayerController& player,
     const PerspectiveGrab& grab,
     const render::RenderStats& renderStats,
-    bool wireframeOn,
+    bool linesOn,
     const std::string& levelTitle,
     const std::string& levelHint,
     int viewportW,
@@ -247,13 +247,13 @@ void ArchitectOverlay::buildHud(
         std::snprintf(
             teleBuf,
             sizeof(teleBuf),
-            "CELL %u | ORBIT DIST %.1fM | FPS %.0f | DRAW CALLS %u/120 | TRIS %u/80K | WIREFRAME %s",
+            "CELL %u | ORBIT DIST %.1fM | FPS %.0f | DRAW CALLS %u | TRIS %u | LINES %s",
             activeCell,
             player.orbitDistance(),
             smoothedFps_,
             renderStats.drawCalls,
             renderStats.trianglesSubmitted,
-            wireframeOn ? "ON" : "OFF"
+            linesOn ? "ON" : "OFF"
         );
         outHud.texts.push_back({30.0f, 44.0f, 1.5f, kWhite, teleBuf});
         outHud.texts.push_back({
@@ -261,7 +261,7 @@ void ArchitectOverlay::buildHud(
             62.0f,
             1.34f,
             kCyan,
-            "[LMB/RSTICK] ORBIT  [WASD/MMB] PAN  [WHEEL/Q,E] ZOOM  [RMB/L1] FIT  [O] EXPORT OBJ  [F3] WIRE  [F12] SHOT  [F1] PLAY"
+            "[LMB/RSTICK] ORBIT  [WASD/MMB] PAN  [WHEEL/Q,E] ZOOM  [RMB/L1] FIT  [O] EXPORT OBJ  [F3] LINES  [F12] SHOT  [F1] PLAY"
         });
     }
 

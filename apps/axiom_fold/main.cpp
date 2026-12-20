@@ -4,7 +4,12 @@
 #include "engine/render/GlesRenderer.h"
 #include "engine/world/WorldState.h"
 #include "game/levels/PrologueLevels.h"
+#include "game/levels/Meridian.h"
+#include "game/levels/Eclipse.h"
+#include "game/levels/EclipseSound.h"
+#include "game/levels/RingCourt.h"
 #include "game/mechanics/PerspectiveGrab.h"
+#include "game/mechanics/HandlingSound.h"
 #include "game/player/PlayerController.h"
 #include "game/workshop/ArchitectOverlay.h"
 
@@ -12,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 
 namespace {
@@ -235,6 +241,9 @@ int runSmokeCapture(const std::string& outDir) {
 int main(int argc, char* argv[]) {
     axiom::game::PrologueLevelId initialLevel = axiom::game::PrologueLevelId::Act0_1_DoorInThePalm;
 
+    enum class Entry { Meridian, Solstice, Prologue, Eclipse, Crossing };
+    Entry entry = Entry::Meridian;
+    bool mute = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--self-check") == 0) {
             return runSelfCheck();
@@ -242,11 +251,15 @@ int main(int argc, char* argv[]) {
         if (std::strcmp(argv[i], "--smoke-capture") == 0 && i + 1 < argc) {
             return runSmokeCapture(argv[i + 1]);
         }
+        if (std::strcmp(argv[i], "--mute") == 0) mute = true;
+        if (std::strcmp(argv[i], "--eclipse-walk") == 0) entry = Entry::Crossing;
+        if (std::strcmp(argv[i], "--eclipse") == 0) entry = Entry::Eclipse;
+        if (std::strcmp(argv[i], "--solstice") == 0) entry = Entry::Solstice;
         if (std::strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
             const int lv = std::atoi(argv[++i]);
-            if (lv == 2) {
-                initialLevel = axiom::game::PrologueLevelId::Act0_2_ThroughTheLookingFrame;
-            }
+            entry = (lv == 1 || lv == 2) ? Entry::Prologue : Entry::Meridian;
+            initialLevel = lv == 2 ? axiom::game::PrologueLevelId::Act0_2_ThroughTheLookingFrame
+                                   : axiom::game::PrologueLevelId::Act0_1_DoorInThePalm;
         }
     }
 
@@ -284,17 +297,59 @@ int main(int argc, char* argv[]) {
     axiom::game::PrologueLevels levels;
     axiom::game::ArchitectOverlay overlay;
     levels.setAssetResolver([&](const std::string& rel) { return platform.resolveAssetPath(rel); });
-    levels.loadLevel(initialLevel, world, player, grab);
+    axiom::game::RingCourt court;
+    axiom::game::Meridian meridian;
+    axiom::game::Eclipse eclipse;
+    const bool illustrated = entry == Entry::Eclipse || entry == Entry::Crossing;
+    const bool tracePrint = illustrated && std::getenv("AXIOM_ECLIPSE_TRACE");
+    const bool tower = entry != Entry::Prologue;
+    const bool promenade = entry == Entry::Meridian;
+    const std::string slug = promenade ? "meridian" : "ring_court";
+    if (illustrated) eclipse.load(world, player, entry == Entry::Crossing);
+    else if (promenade) meridian.load(world, player);
+    else if (entry == Entry::Solstice) court.load(world, player);
+    else levels.loadLevel(initialLevel, world, player, grab);
+    axiom::game::HandlingSound sound;
+    axiom::game::EclipseSound wind;
+    const bool landscape = illustrated && !mute && wind.init();
+    const bool audible = promenade && !mute && sound.init();
+
+    auto simulate = [&](const axiom::platform::InputState& stepInput, double dt) {
+        if (illustrated) {
+            eclipse.step(world, player, stepInput, dt);
+            if (landscape) wind.step(eclipse, player, dt);
+            return;
+        }
+        if (promenade) {
+            meridian.step(world, player, stepInput, dt);
+            if (audible) {
+                if (stepInput.undoPressed) sound.reset();
+                else sound.step(world, player, meridian, dt);
+            }
+            return;
+        }
+        const axiom::EntityId focus = grab.isHolding() ? grab.heldEntity() : grab.hoveredEntity();
+        player.step(world, stepInput, dt, grab.heldEntity(), focus);
+        if (tower) {
+            court.step(world, player, stepInput, dt);
+        } else {
+            grab.step(world, player, stepInput, dt);
+            std::string toast;
+            levels.step(world, player, grab, dt, &toast);
+            if (!toast.empty()) overlay.showToast(toast, 3.6);
+        }
+    };
 
     platform.setRelativeMouseCapture(true);
     platform.setAmbientLedRgb(0.0f, 0.90f, 1.0f);
-    overlay.showToast("WELCOME TO AXIOM // FOLD M1 PROLOGUE", 3.5);
+    if (!tower) overlay.showToast("WELCOME TO AXIOM // FOLD M1 PROLOGUE", 3.5);
 
     constexpr double kFixedDt = 1.0 / 60.0;
     double prevTime = platform.nowSeconds();
     double accumulator = 0.0;
     axiom::render::HudDrawList hud;
 
+    int exitCode = 0;
     bool running = true;
     while (running) {
         const double now = platform.nowSeconds();
@@ -310,8 +365,11 @@ int main(int argc, char* argv[]) {
         }
 
         // Handle camera mode, level switching, wireframe, and OBJ export commands
-        if (input.toggleCameraModePressed) {
-            const axiom::EntityId focus = grab.isHolding() ? grab.heldEntity() : grab.hoveredEntity();
+        if (!illustrated && input.toggleCameraModePressed) {
+            const axiom::EntityId focus = promenade ? meridian.focus() :
+                (grab.isHolding() ? grab.heldEntity() : grab.hoveredEntity());
+            if (promenade) meridian.release(world);
+            if (audible) sound.reset();
             if (grab.isHolding()) {
                 grab.releaseHeld(world);
             }
@@ -327,34 +385,42 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        if (input.toggleWireframePressed) {
-            renderer.setWireframeOverlay(!renderer.wireframeOverlay());
-            overlay.showToast(renderer.wireframeOverlay() ? "WIREFRAME OVERLAY: ON" : "WIREFRAME OVERLAY: OFF", 2.0);
+        if (illustrated) {
+            if (input.toggleWireframePressed || input.nextLevelPressed) eclipse.turnPage(1);
+            if (input.prevLevelPressed) eclipse.turnPage(-1);
+        } else if (input.toggleWireframePressed) {
+            if (tower) renderer.setStructureDrawing(!renderer.structureDrawing());
+            else renderer.setWireframeOverlay(!renderer.wireframeOverlay());
         }
 
         if (input.resetLevelPressed) {
-            levels.loadLevel(levels.currentLevel(), world, player, grab);
+            if (audible) sound.reset();
+            if (landscape) wind.reset();
+            if (illustrated) eclipse.reset(world, player);
+            else if (promenade) meridian.load(world, player);
+            else if (entry == Entry::Solstice) court.load(world, player);
+            else levels.loadLevel(levels.currentLevel(), world, player, grab);
             platform.setRelativeMouseCapture(true);
             overlay.showToast("LEVEL RESET", 2.0);
             accumulator = 0.0;
-        } else if (input.requestedLevelIndex == 0 || input.prevLevelPressed) {
+        } else if (!tower && (input.requestedLevelIndex == 0 || input.prevLevelPressed)) {
             levels.loadLevel(axiom::game::PrologueLevelId::Act0_1_DoorInThePalm, world, player, grab);
             platform.setRelativeMouseCapture(true);
             overlay.showToast("LOADED ACT 0-1 // DOOR IN THE PALM", 2.6);
             accumulator = 0.0;
-        } else if (input.requestedLevelIndex == 1 || input.nextLevelPressed) {
+        } else if (!tower && (input.requestedLevelIndex == 1 || input.nextLevelPressed)) {
             levels.loadLevel(axiom::game::PrologueLevelId::Act0_2_ThroughTheLookingFrame, world, player, grab);
             platform.setRelativeMouseCapture(true);
             overlay.showToast("LOADED ACT 0-2 // THROUGH THE LOOKING FRAME", 2.6);
             accumulator = 0.0;
         }
 
-        if (input.exportObjPressed) {
+        if (!illustrated && input.exportObjPressed) {
             overlay.exportCellObj(
                 world,
                 player.activeRenderCell(),
                 platform.exportDirectory(),
-                levels.levelSlug()
+                tower ? slug : levels.levelSlug()
             );
         }
 
@@ -367,67 +433,68 @@ int main(int argc, char* argv[]) {
                 stepInput.mousePitchDelta = 0.0f;
                 stepInput.zoomDelta = 0.0f;
                 stepInput.jumpPressed = false;
+                stepInput.undoPressed = false;
                 stepInput.grabPressed = false;
                 stepInput.grabReleased = false;
                 stepInput.secondaryPressed = false;
             }
             firstStep = false;
 
-            const axiom::EntityId focus = grab.isHolding() ? grab.heldEntity() : grab.hoveredEntity();
-            player.step(world, stepInput, kFixedDt, grab.heldEntity(), focus);
-            grab.step(world, player, stepInput, kFixedDt);
-
-            std::string levelToast;
-            levels.step(world, player, grab, kFixedDt, &levelToast);
-            if (!levelToast.empty()) {
-                overlay.showToast(levelToast, 3.6);
-            }
+            simulate(stepInput, kFixedDt);
 
             accumulator -= kFixedDt;
         }
-        // If frame ran faster than 60Hz and accumulator didn't tick yet, preserve mouse motion?
-        // With vsync=60Hz accumulator ticks once per frame; if >60Hz, apply mouse look immediately so zero mouse lag!
-        if (firstStep && (std::abs(input.mouseYawDelta) > 0.0f || std::abs(input.mousePitchDelta) > 0.0f ||
-                          input.grabPressed || input.grabReleased || input.secondaryPressed || input.jumpPressed)) {
-            const axiom::EntityId focus = grab.isHolding() ? grab.heldEntity() : grab.hoveredEntity();
-            player.step(world, input, frameDt, grab.heldEntity(), focus);
-            grab.step(world, player, input, frameDt);
-            std::string levelToast;
-            levels.step(world, player, grab, frameDt, &levelToast);
-            if (!levelToast.empty()) {
-                overlay.showToast(levelToast, 3.6);
-            }
+        // An immediate input can arrive after several short render frames. Consume
+        // their entire remainder once, so moving the mouse never loses simulation time.
+        if (firstStep && accumulator > 0 && (std::abs(input.mouseYawDelta) > 0.0f || std::abs(input.mousePitchDelta) > 0.0f ||
+                          input.grabPressed || input.grabReleased || input.secondaryPressed || input.jumpPressed ||
+                          input.undoPressed || input.zoomDelta != 0)) {
+            simulate(input, accumulator);
             accumulator = 0.0;
         }
 
-        overlay.step(frameDt, 1.0 / frameDt);
-
         const int drawW = platform.drawableWidth();
         const int drawH = platform.drawableHeight();
-        const auto camParams = player.buildRenderParams(world, drawW, drawH, 2);
+        if (illustrated) {
+            if (landscape) wind.pump();
+            if (tracePrint) {
+                const auto p = player.capsule().pose.frame.col(3).xyz();
+                const auto f = player.eyeForwardInCell();
+                std::fprintf(stderr,"walk %u %.5f %.5f %.5f %.6f %.6f %.6f %d %d\n",
+                             player.capsule().pose.cell,p.x,p.y,p.z,std::atan2(f.x,-f.z),
+                             std::asin(f.y),eclipse.angle(),int(eclipse.illustration().plate),
+                             int(player.capsule().grounded));
+            }
+            const auto camera = eclipse.camera(world, player, drawW, drawH);
+            if (!renderer.renderIllustration(world, camera, eclipse.illustration())) {
+                std::fprintf(stderr, "[AXIOM // FOLD] The print study requires GLES 3 and depth textures.\n");
+                exitCode = 1;
+                break;
+            }
+        } else {
+            overlay.step(frameDt, 1.0 / frameDt);
+            const auto camParams = player.buildRenderParams(world, drawW, drawH,
+                                                           promenade ? axiom::game::Meridian::viewDepth : 2);
 
-        overlay.buildHud(
-            world,
-            player,
-            grab,
-            renderer.stats(),
-            renderer.wireframeOverlay(),
-            levels.levelTitle(),
-            levels.levelHint(),
-            drawW,
-            drawH,
-            hud
-        );
+            if (!tower || player.cameraMode() == axiom::game::CameraMode::Orbit) {
+                overlay.buildHud(world, player, grab, renderer.stats(),
+                                 renderer.wireframeOverlay() || renderer.structureDrawing(),
+                                 tower ? (promenade ? "MERIDIAN" : "RING COURT") : levels.levelTitle(),
+                                 levels.levelHint(), drawW, drawH, hud);
+            } else {
+                hud.clear();
+            }
 
-        const axiom::EntityId ignoreAvatar =
-            (player.cameraMode() == axiom::game::CameraMode::FirstPerson) ? player.playerAvatarEntity() : axiom::INVALID_ID;
-        renderer.renderFrame(world, camParams, hud, ignoreAvatar);
+            const axiom::EntityId ignoreAvatar =
+                (player.cameraMode() == axiom::game::CameraMode::FirstPerson) ? player.playerAvatarEntity() : axiom::INVALID_ID;
+            renderer.renderFrame(world, camParams, hud, ignoreAvatar);
+        }
 
         // Capture screenshot (and OBJ+MTL when in Architect Orbit mode) BEFORE invalidating depth/stencil & swapping!
         if (input.screenshotPressed) {
             overlay.captureScreenshotPng(renderer, drawW, drawH, platform.screenshotDirectory());
             if (player.cameraMode() == axiom::game::CameraMode::Orbit) {
-                overlay.exportCellObj(world, player.activeRenderCell(), platform.exportDirectory(), levels.levelSlug());
+                overlay.exportCellObj(world, player.activeRenderCell(), platform.exportDirectory(), tower ? slug : levels.levelSlug());
             }
         }
 
@@ -435,7 +502,9 @@ int main(int argc, char* argv[]) {
         platform.swapBuffers();
     }
 
+    wind.shutdown();
+    sound.shutdown();
     renderer.shutdown();
     platform.shutdown();
-    return 0;
+    return exitCode;
 }

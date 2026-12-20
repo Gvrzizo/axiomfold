@@ -4,209 +4,241 @@
 #include <cmath>
 
 namespace axiom::render {
-
 namespace {
 
-// Clips a 4D homogeneous polygon against w >= wEps (near homogeneous half-space).
-std::vector<Vec4d> clipPolygonW(const std::vector<Vec4d>& poly, double wEps = 1e-3) {
-    std::vector<Vec4d> out;
-    if (poly.size() < 3) {
-        return out;
-    }
-    out.reserve(poly.size() + 2);
-    for (size_t i = 0; i < poly.size(); ++i) {
-        const Vec4d& a = poly[i];
-        const Vec4d& b = poly[(i + 1) % poly.size()];
-        const bool aIn = (a.w >= wEps);
-        const bool bIn = (b.w >= wEps);
+using Polygon = std::vector<Vec4d>;
 
-        if (aIn && bIn) {
-            out.push_back(b);
-        } else if (aIn && !bIn) {
-            const double t = (a.w - wEps) / (a.w - b.w);
-            out.push_back(a + (b - a) * t);
-        } else if (!aIn && bIn) {
-            const double t = (a.w - wEps) / (a.w - b.w);
-            out.push_back(a + (b - a) * t);
-            out.push_back(b);
-        }
+// Keep dot(plane, p) >= limit. Until the last divide, clipping remains
+// well-defined even when the opening straddles the eye.
+void clip(Polygon& poly, Polygon& scratch, Vec4d plane, double limit = 0) {
+    // Most side planes accept the whole polygon. Avoid copying it on
+    // every segment of a rounded arch.
+    if (std::none_of(poly.begin(), poly.end(), [&](auto p) { return plane.dotEuclidean(p) < limit; }))
+        return;
+    scratch.clear();
+    auto a = poly.back();
+    auto da = plane.dotEuclidean(a) - limit;
+    for (auto b : poly) {
+        const double db = plane.dotEuclidean(b) - limit;
+        if ((da < 0) != (db < 0)) scratch.push_back(a + (b - a) * (da / (da - db)));
+        if (db >= 0) scratch.push_back(b);
+        a = b;
+        da = db;
     }
-    return out;
+    poly.swap(scratch);
 }
 
-void buildRecursive(
-    const WorldState& world,
-    const CameraRenderParams& rootCam,
-    CellId currCell,
-    const Mat4d& currView,
-    const Mat4d& currProj,
-    const Vec3d& camPosInCurr,
-    int currParity,
-    const math::IntRect& parentScissor,
-    int depth,
-    PortalId incomingTwinId,
-    std::vector<VisiblePortalNode>& outNodes
-) {
-    if (depth > rootCam.maxPortalDepth || currCell >= world.cells.size()) {
-        return;
+// Every edge of the projected convex opening bounds a plane through the
+// eye. These planes are shared by all children, including mirrored views.
+// Use a subpixel guard for raster snapping at a common silhouette.
+Polygon aperturePlanes(const Polygon& contour, const CameraRenderParams& camera) {
+    Polygon planes;
+    planes.reserve(contour.size());
+    const auto first = contour.front();
+    double winding = 0;
+    for (size_t i = 2; i < contour.size(); ++i) {
+        const auto a = contour[i - 1] - first, b = contour[i] - first;
+        winding += a.x*b.y - b.x*a.y;
     }
+    // A degenerate silhouette must not act as a solid occluder. Keep
+    // the scissor and let the stencil handle it conservatively.
+    if (std::abs(winding) < 1e-15) return planes;
+    auto a = contour.back();
+    for (auto b : contour) {
+        auto n = Vec4d{a.y-b.y, b.x-a.x, 0, a.x*b.y-b.x*a.y};
+        if (winding < 0) n = n * -1;
+        n.w += std::abs(n.x)/camera.viewportWidth + std::abs(n.y)/camera.viewportHeight;
+        planes.push_back(n);
+        a = b;
+    }
+    return planes;
+}
 
-    const double aspect = (rootCam.viewportHeight > 0)
-                              ? (static_cast<double>(rootCam.viewportWidth) / static_cast<double>(rootCam.viewportHeight))
-                              : (4.0 / 3.0);
-
-    for (PortalId pid : world.cells[currCell].outgoingPortals) {
-        if (pid == incomingTwinId || pid >= world.portals.size()) {
-            continue;
-        }
-        const PortalEdge& edge = world.portals[pid];
-        if (!edge.active || edge.dstCell >= world.cells.size()) {
-            continue;
-        }
-
-        // 1. Viewer must stand on the front (+Z) side of `edge.srcFrame`.
-        const Mat4d invSrc = math::invert4x4(edge.srcFrame);
-        const Vec3d localCam = (invSrc * Vec4d{camPosInCurr.x, camPosInCurr.y, camPosInCurr.z, 1.0}).xyz();
-        if (localCam.z <= -0.04) {
-            continue;
-        }
-
-        // 2. Compute 2D screen-space bounding box intersected with `parentScissor`.
-        math::IntRect scissor = parentScissor;
-        const bool inPortalPocket =
-            (localCam.z < rootCam.nearDist * 3.0) &&
-            (std::abs(localCam.x) <= edge.halfExtents.x + 0.35) &&
-            (std::abs(localCam.y) <= edge.halfExtents.y + 0.35);
-
-        if (!inPortalPocket) {
-            const Mat4d mvp = currProj * currView * edge.srcFrame;
-            std::vector<Vec4d> clipVerts;
-            clipVerts.reserve(edge.localClipPolygon.size());
-            for (const Vec3f& lp : edge.localClipPolygon) {
-                clipVerts.push_back(mvp * Vec4d{lp.x, lp.y, lp.z, 1.0});
+// A near-straddling opening has two planar pieces in NDC: ordinary parent
+// depth beyond the near plane, and constant depth -1 in front of it. Split
+// before clamping so no triangle interpolates a fictitious depth across
+// the crease. This replaces the old fixed-depth box behind the opening.
+void pocketMask(const Polygon& opening, Polygon& scratch, std::vector<Vec3f>& mask) {
+    for (double sign : {1., -1.}) {
+        Polygon piece = opening;
+        clip(piece, scratch, {0, 0, sign, sign});
+        for (size_t i = 2; i < piece.size(); ++i) {
+            for (const auto& p : {piece[0], piece[i-1], piece[i]}) {
+                mask.push_back(Vec3f::fromDouble({p.x/p.w, p.y/p.w, std::clamp(p.z/p.w, -1., 1.)}));
             }
-            const std::vector<Vec4d> clipped = clipPolygonW(clipVerts, 1e-3);
-            if (clipped.size() < 3) {
-                continue;
-            }
-
-            double minNdcX = +2.0, maxNdcX = -2.0;
-            double minNdcY = +2.0, maxNdcY = -2.0;
-            for (const Vec4d& cv : clipped) {
-                const double invW = 1.0 / cv.w;
-                const double nx = cv.x * invW;
-                const double ny = cv.y * invW;
-                minNdcX = std::min(minNdcX, nx);
-                maxNdcX = std::max(maxNdcX, nx);
-                minNdcY = std::min(minNdcY, ny);
-                maxNdcY = std::max(maxNdcY, ny);
-            }
-
-            if (maxNdcX < -1.0 || minNdcX > +1.0 || maxNdcY < -1.0 || minNdcY > +1.0) {
-                continue;
-            }
-
-            minNdcX = std::clamp(minNdcX, -1.0, 1.0);
-            maxNdcX = std::clamp(maxNdcX, -1.0, 1.0);
-            minNdcY = std::clamp(minNdcY, -1.0, 1.0);
-            maxNdcY = std::clamp(maxNdcY, -1.0, 1.0);
-
-            const int px0 = static_cast<int>(std::floor((minNdcX * 0.5 + 0.5) * rootCam.viewportWidth)) - 1;
-            const int px1 = static_cast<int>(std::ceil((maxNdcX * 0.5 + 0.5) * rootCam.viewportWidth)) + 1;
-            const int py0 = static_cast<int>(std::floor((minNdcY * 0.5 + 0.5) * rootCam.viewportHeight)) - 1;
-            const int py1 = static_cast<int>(std::ceil((maxNdcY * 0.5 + 0.5) * rootCam.viewportHeight)) + 1;
-
-            scissor = parentScissor.intersect({px0, py0, px1 - px0, py1 - py0});
         }
+    }
+}
 
-        // PowerVR Red Line 4: prune tiny sub-16px^2 portal slivers immediately!
-        if (scissor.area() < 16) {
-            continue;
-        }
+struct Opening {
+    PortalId id;
+    math::IntRect rect;
+    Polygon contour;
+    Vec4d destinationPlane;
+    std::vector<Vec3f> pocket;
+    double closest = 1, farthest = -1;
+    bool entirelyBeforeNear = true;
+};
 
-        // 3. Construct virtual camera view & Lengyel oblique near-plane projection for `edge.dstCell`.
-        const Mat4d dstView = currView * edge.dstToSrcMatrix;
-        const Mat4d invDstView = math::invert4x4(dstView);
-        const Vec4d virtCam4 = invDstView.col(3);
-        const double invVirtW = (std::abs(virtCam4.w) > 1e-12) ? (1.0 / virtCam4.w) : 1.0;
-        const Vec3d virtCamPos = virtCam4.xyz() * invVirtW;
+// A nearer portal (or an opaque object hiding that portal) wins each
+// covered depth test, independently of the order in which siblings draw.
+// Only reject strict containment, never just overlapping rectangles.
+bool hiddenBy(const Opening& target, const Opening& blocker, const CameraRenderParams& camera) {
+    if (target.closest < blocker.farthest + 1e-5) return false;
+    if (blocker.rect.intersect(target.rect).area() != target.rect.area()) return false;
+    const auto planes = aperturePlanes(blocker.contour, camera);
+    if (planes.empty()) return false;
+    for (auto n : planes) {
+        // Shrink the blocker by a full pixel, allowing for its outward guard.
+        const double guard = 3*(std::abs(n.x)/camera.viewportWidth + std::abs(n.y)/camera.viewportHeight);
+        if (guard == 0) continue;
+        for (auto p : target.contour)
+            if (n.dotEuclidean(p) < guard) return false;
+    }
+    return true;
+}
 
-        const double dstK = world.cells[edge.dstCell].curvatureK;
-        Mat4d dstProj = math::curvedPerspective(dstK, rootCam.fovYRadians, aspect, rootCam.nearDist, rootCam.farDist);
+bool projectOpening(const PortalEdge& edge, const CameraRenderParams& camera, int depth,
+                    const Mat4d& viewProjection, const Mat4d& inverseView, const Polygon& sidePlanes,
+                    const math::IntRect& parentRect, Opening& opening, Polygon& scratch) {
+    const auto localFromView = math::invert4x4(edge.srcFrame) * inverseView;
+    const auto localZ = math::matRow(localFromView, 2);
+    // PortalSweep crosses at -1e-6 in body units. At the exact crossing
+    // evaluate the limiting silhouette from the current side of the seam.
+    const double epsilon = 1e-6 * localZ.xyz().length();
+    if (localZ.w < -epsilon) return false;
+    // The glue maps z_dst = -scaleRatio * z_src. Only the plane sign
+    // matters after normalization, also through a mirrored connection.
+    opening.destinationPlane = localZ * -1;
+    auto mvp = viewProjection * edge.srcFrame;
+    if (depth == 1 && localZ.w < epsilon)
+        mvp.setCol(3, mvp.col(3) + mvp.col(2) * (localZ.w - epsilon));
 
-        // Apply Lengyel oblique near-plane whenever virtual camera is strictly behind dstFrame (localZ < -0.025).
-        const Mat4d invDstFrame = math::invert4x4(edge.dstFrame);
-        const double virtLocalZ = (invDstFrame * Vec4d{virtCamPos.x, virtCamPos.y, virtCamPos.z, 1.0}).z;
-        if (virtLocalZ < -0.025) {
-            const Mat4d dstLocalFromView = invDstFrame * invDstView;
-            Vec4d clipPlaneView = math::matRow(dstLocalFromView, 2);
-            // Small epsilon bias so architectural jamb/trim sitting on z=0 is never z-clipped.
-            clipPlaneView.w += 0.002;
-            dstProj = math::applyObliqueNearPlane(dstProj, clipPlaneView);
-        } else {
-            const double pocketNear = std::clamp(std::abs(virtLocalZ) * 0.45, 0.015, rootCam.nearDist);
-            dstProj = math::curvedPerspective(dstK, rootCam.fovYRadians, aspect, pocketNear, rootCam.farDist);
-        }
+    Polygon& contour = opening.contour;
+    contour.reserve(edge.localClipPolygon.size() + 6);
+    for (auto p : edge.localClipPolygon) contour.push_back(mvp * Vec4d{p.x, p.y, p.z, 1});
+    clip(contour, scratch, {0, 0, 0, 1}, 1e-10);
+    clip(contour, scratch, {0, 0, -1, 1});
+    // Below the root the near plane is the incoming doorway. A child
+    // between it and the virtual eye cannot be reached by any visible ray.
+    if (depth > 1) clip(contour, scratch, {0, 0, 1, 1});
+    for (auto plane : sidePlanes) {
+        if (contour.size() < 3) return false;
+        clip(contour, scratch, plane);
+    }
+    if (contour.size() < 3) return false;
 
-        VisiblePortalNode node{};
-        node.portalId = pid;
-        node.srcCell = currCell;
+    if (depth == 1 && std::any_of(contour.begin(), contour.end(), [](auto p) { return p.z < -p.w; }))
+        pocketMask(contour, scratch, opening.pocket);
+
+    double left = 1, right = -1, bottom = 1, top = -1;
+    for (auto& p : contour) {
+        p = p * (1 / p.w);
+        left = std::min(left, p.x);
+        right = std::max(right, p.x);
+        bottom = std::min(bottom, p.y);
+        top = std::max(top, p.y);
+        opening.entirelyBeforeNear &= depth == 1 && p.z <= -1;
+        p.z = std::max(p.z, -1.);
+        opening.closest = std::min(opening.closest, p.z);
+        opening.farthest = std::max(opening.farthest, p.z);
+    }
+    const int x = int(std::floor((left + 1)*.5*camera.viewportWidth)) - 1;
+    const int y = int(std::floor((bottom + 1)*.5*camera.viewportHeight)) - 1;
+    const int xmax = int(std::ceil((right + 1)*.5*camera.viewportWidth)) + 1;
+    const int ymax = int(std::ceil((top + 1)*.5*camera.viewportHeight)) + 1;
+    opening.rect = parentRect.intersect({x, y, xmax-x, ymax-y});
+    return opening.rect.area() > 0;
+}
+
+Mat4d destinationProjection(const CameraRenderParams& root, double curvature, Vec4d plane, bool beforeNear) {
+    const double aspect = double(root.viewportWidth) / root.viewportHeight;
+    const auto proj = math::curvedPerspective(curvature, root.fovYRadians, aspect, root.nearDist, root.farDist);
+    // If every visible ray crosses before the normal near plane, that
+    // plane already clips everything between the virtual eye and the seam.
+    if (beforeNear) return proj;
+
+    // Normalize in eye units, including all accumulated changes of scale.
+    // Leave a small allowance for the float vertex transform on the jamb.
+    const double length = plane.xyz().length();
+    if (!(length > 0 && plane.w < 0)) return proj;
+    plane = plane * (1 / length);
+    // At an eye lying in the plane the oblique projection is singular:
+    // all distances on each ray get identical depth. Within a millimetre
+    // in eye units retain ordinary depth, also for a sideways crossing.
+    if (plane.w > -.001) return proj;
+    plane.w += 1.e-5;
+    // Lengyel's opposite far corner must be on the visible side. Protect
+    // the division for an almost tangent plane or one beyond the far clip.
+    const double support = std::abs(plane.x / proj(0,0)) + std::abs(plane.y / proj(1,1)) -
+                           plane.z + plane.w * (1 + proj(2,2)) / proj(2,3);
+    return support > 1e-8 ? math::applyObliqueNearPlane(proj, plane) : proj;
+}
+
+void buildRecursive(const WorldState& world, const CameraRenderParams& root, CellId cell,
+                    const Mat4d& view, const Mat4d& inverseView, const Mat4d& proj, int parity,
+                    const math::IntRect& parentRect, const Polygon& planes, int depth, PortalId incoming,
+                    std::vector<VisiblePortalNode>& out) {
+    if (depth > root.maxPortalDepth || cell >= world.cells.size()) return;
+    const auto viewProjection = proj * view;
+    const auto& outgoing = world.cells[cell].outgoingPortals;
+    std::vector<Opening> openings;
+    openings.reserve(outgoing.size());
+    Polygon scratch;
+    for (auto id : outgoing) {
+        if (id == incoming || id >= world.portals.size()) continue;
+        const auto& edge = world.portals[id];
+        if (!edge.active || edge.dstCell >= world.cells.size()) continue;
+        Opening opening{};
+        opening.id = id;
+        if (projectOpening(edge, root, depth, viewProjection, inverseView, planes, parentRect, opening, scratch))
+            openings.push_back(std::move(opening));
+    }
+    out.reserve(openings.size());
+    for (auto& opening : openings) {
+        if (std::any_of(openings.begin(), openings.end(), [&](const auto& blocker) {
+                return hiddenBy(opening, blocker, root);
+            })) continue;
+        const auto& edge = world.portals[opening.id];
+        auto& node = out.emplace_back();
+        node.portalId = opening.id;
+        node.srcCell = cell;
         node.dstCell = edge.dstCell;
         node.depth = depth;
-        node.parity = currParity * edge.chiralityFlip;
-        node.usePortalPocket = inPortalPocket;
-        node.scissorRect = scissor;
-        node.parentView = currView;
-        node.parentProj = currProj;
+        node.parity = parity * edge.chiralityFlip;
+        node.usePortalPocket = !opening.pocket.empty();
+        node.pocketTriangles = std::move(opening.pocket);
+        node.scissorRect = opening.rect;
+        node.parentView = view;
+        node.parentProj = proj;
         node.portalModelInParent = edge.srcFrame;
-        node.dstView = dstView;
-        node.dstObliqueProj = dstProj;
-        node.virtualCamPosInDst = virtCamPos;
+        node.dstView = view * edge.dstToSrcMatrix;
+        const auto dstInverseView = edge.srcToDstMatrix * inverseView;
+        const auto eye = dstInverseView.col(3);
+        node.virtualCamPosInDst = eye.xyz() * (std::abs(eye.w) > 1e-12 ? 1/eye.w : 1.);
+        node.dstObliqueProj = destinationProjection(root, world.cells[edge.dstCell].curvatureK,
+                                                    opening.destinationPlane, opening.entirelyBeforeNear);
 
-        if (depth < rootCam.maxPortalDepth) {
-            buildRecursive(
-                world,
-                rootCam,
-                edge.dstCell,
-                dstView,
-                dstProj,
-                virtCamPos,
-                node.parity,
-                scissor,
-                depth + 1,
-                edge.twinId,
-                node.children
-            );
+        if (depth < root.maxPortalDepth) {
+            const auto sides = aperturePlanes(opening.contour, root);
+            buildRecursive(world, root, edge.dstCell, node.dstView, dstInverseView, node.dstObliqueProj,
+                           node.parity, opening.rect, sides.empty() ? planes : sides,
+                           depth+1, edge.twinId, node.children);
         }
-
-        outNodes.push_back(std::move(node));
     }
 }
 
 } // namespace
 
 std::vector<VisiblePortalNode> PortalPass::collectVisiblePortals(
-    const WorldState& world,
-    const CameraRenderParams& camera
+    const WorldState& world, const CameraRenderParams& camera
 ) {
     std::vector<VisiblePortalNode> roots;
-    if (camera.viewportWidth <= 0 || camera.viewportHeight <= 0) {
-        return roots;
-    }
+    if (camera.viewportWidth <= 0 || camera.viewportHeight <= 0) return roots;
     const math::IntRect fullRect{0, 0, camera.viewportWidth, camera.viewportHeight};
-    buildRecursive(
-        world,
-        camera,
-        camera.cell,
-        camera.viewMatrix,
-        camera.projMatrix,
-        camera.cameraPosInCell,
-        camera.parity,
-        fullRect,
-        1,
-        INVALID_ID,
-        roots
-    );
+    const Polygon viewport{{1,0,0,1}, {-1,0,0,1}, {0,1,0,1}, {0,-1,0,1}};
+    buildRecursive(world, camera, camera.cell, camera.viewMatrix, math::invert4x4(camera.viewMatrix),
+                   camera.projMatrix, camera.parity, fullRect, viewport, 1, INVALID_ID, roots);
     return roots;
 }
 

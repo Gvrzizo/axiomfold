@@ -99,7 +99,7 @@ void PlayerController::zoomToFit(const WorldState& world, EntityId focusEntity) 
         for (EntityId eid : world.cells[orbitCell_].entities) {
             if (eid == avatarEntityId_ || eid >= world.entities.size()) continue;
             const Entity& ent = world.entities[eid];
-            if (!ent.visible || ent.meshId >= world.meshes.size()) continue;
+            if (!ent.visible || ent.backdrop || ent.meshId >= world.meshes.size()) continue;
             const Mat4d M = ent.localModelMatrix();
             const math::AABB& lb = world.meshes[ent.meshId].localBounds;
             if (!lb.valid()) continue;
@@ -190,9 +190,10 @@ void PlayerController::step(
             math::degToRad(86.0)
         );
 
-        if (std::abs(input.zoomDelta) > 1e-5f) {
+        const double zoom = input.zoomDelta + input.zoomAxis * 4.8 * dt;
+        if (std::abs(zoom) > 1e-5) {
             orbitDistance_ = std::clamp(
-                orbitDistance_ * std::exp(-static_cast<double>(input.zoomDelta) * 0.16),
+                orbitDistance_ * std::exp(-zoom * 0.16),
                 0.65,
                 65.0
             );
@@ -269,7 +270,10 @@ render::CameraRenderParams PlayerController::buildRenderParams(
 
         params.cameraPosInCell = eye;
         params.nearDist = 0.07;
-        params.farDist = 90.0;
+        // viewMatrix measures distances in body lengths. Keep the whole building in
+        // range even when a repeated scale loop makes the viewer very small.
+        const bool outdoor = params.cell < world.cells.size() && world.cells[params.cell].daylight;
+        params.farDist = (outdoor ? 180.0 : 90.0) / std::min(1.0, s);
         params.viewMatrix = math::invert4x4(camFrame);
         params.projMatrix = math::curvedPerspective(K, params.fovYRadians, aspect, params.nearDist, params.farDist);
     } else {

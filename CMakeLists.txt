@@ -32,8 +32,26 @@ else()
     set(AXIOM_GLES_TARGET trimui_glesv2)
 endif()
 
+# Use the same shader sources in installed assets and in the no-assets fallback.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    assets/shaders/lit_manifold.vert assets/shaders/lit_manifold.frag)
+file(READ assets/shaders/lit_manifold.vert LIT_VERTEX)
+file(READ assets/shaders/lit_manifold.frag LIT_FRAGMENT)
+configure_file(engine/render/LitShaders.h.in generated/LitShaders.h @ONLY)
+
+# The print study is also runnable directly from the executable.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    assets/shaders/print.vert assets/shaders/print.frag
+    assets/shaders/plate.vert assets/shaders/plate.frag)
+file(READ assets/shaders/print.vert PRINT_VERTEX)
+file(READ assets/shaders/print.frag PRINT_FRAGMENT)
+file(READ assets/shaders/plate.vert PLATE_VERTEX)
+file(READ assets/shaders/plate.frag PLATE_FRAGMENT)
+configure_file(engine/render/PrintShaders.h.in generated/PrintShaders.h @ONLY)
+
 add_library(axiom_engine STATIC
     engine/platform/Platform.cpp
+    engine/platform/Resonance.cpp
     engine/math/CayleyKlein.cpp
     engine/math/LinearAlgebra.cpp
     engine/geometry/MeshData.cpp
@@ -49,6 +67,7 @@ add_library(axiom_engine STATIC
 )
 target_include_directories(axiom_engine PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
+    PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 target_compile_options(axiom_engine PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(axiom_engine PRIVATE
@@ -59,7 +78,30 @@ target_link_libraries(axiom_engine PRIVATE
 add_library(axiom_game STATIC
     game/player/PlayerController.cpp
     game/mechanics/PerspectiveGrab.cpp
+    game/mechanics/Carry.cpp
+    game/mechanics/CarryGeometry.cpp
+    game/mechanics/HandlingSound.cpp
     game/workshop/ArchitectOverlay.cpp
+    game/levels/RingCourt.cpp
+    game/levels/Solstice.cpp
+    game/levels/Heliograph.cpp
+    game/levels/FiveRooms.cpp
+    game/levels/Harbour.cpp
+    game/levels/Meridian.cpp
+    game/levels/Eclipse.cpp
+    game/levels/Crossing.cpp
+    game/levels/WhiteBridge.cpp
+    game/levels/PoolWalk.cpp
+    game/levels/NightBridge.cpp
+    game/levels/EclipseSound.cpp
+    game/levels/EclipseCity.cpp
+    game/levels/PrintBuilder.cpp
+    game/levels/WhiteCourt.cpp
+    game/levels/SplitBridge.cpp
+    game/levels/FrameWalks.cpp
+    game/levels/Colophon.cpp
+    game/levels/Observatory.cpp
+    game/levels/Parallax.cpp
     game/levels/PrologueLevels.cpp
 )
 target_include_directories(axiom_game PUBLIC
@@ -79,6 +121,32 @@ target_link_libraries(axiomfold PRIVATE
 
 if(AXIOM_BUILD_TESTS)
     enable_testing()
+
+    foreach(case IN ITEMS carry five_rooms parallax observatory meridian aperture resonance eclipse colophon crossing)
+        add_executable(test_${case} tests/test_${case}.cpp)
+        target_compile_options(test_${case} PRIVATE -Wall -Wextra -Wpedantic)
+        target_link_libraries(test_${case} PRIVATE axiom_game)
+        add_test(NAME ${case} COMMAND test_${case})
+    endforeach()
+    add_test(NAME ExteriorAndCircuit COMMAND test_meridian "" circuit)
+    add_test(NAME FourWorkingWindows COMMAND test_meridian "" windows)
+    add_test(NAME ShortBeamRetry COMMAND test_meridian "" short)
+    add_test(NAME SealOnOriginalPedestal COMMAND test_meridian "" seal)
+    add_test(NAME ReverseTransport COMMAND test_meridian "" reverse)
+    add_test(NAME WorkshopDetours COMMAND test_meridian "" detours)
+    add_test(NAME BeamEndStop COMMAND test_meridian "" stop)
+    add_test(NAME FollowTheBeam COMMAND test_meridian "" follow)
+    add_test(NAME UnstackCargo COMMAND test_meridian "" stack)
+    add_test(NAME EighthScaleRoute COMMAND test_meridian "" gutter)
+    add_executable(test_mesh_views tests/test_mesh_views.cpp)
+    target_compile_options(test_mesh_views PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_mesh_views PRIVATE axiom_engine)
+    add_test(NAME MeshViews COMMAND test_mesh_views)
+
+    add_executable(test_ring_court tests/test_ring_court.cpp)
+    target_compile_options(test_ring_court PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_ring_court PRIVATE axiom_game axiom_engine)
+    add_test(NAME RingCourtTraversal COMMAND test_ring_court)
 
     add_executable(test_cayley_klein
         tests/test_cayley_klein.cpp
@@ -100,4 +168,14 @@ if(AXIOM_BUILD_TESTS)
     target_compile_options(test_world_and_gameplay PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(test_world_and_gameplay PRIVATE axiom_game axiom_engine)
     add_test(NAME WorldAndGameplayM1 COMMAND test_world_and_gameplay)
+
+    add_executable(test_contacts tests/test_contacts.cpp)
+    target_compile_options(test_contacts PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_contacts PRIVATE axiom_engine)
+    add_test(NAME CapsuleContacts COMMAND test_contacts)
+
+    add_executable(test_screen tests/test_screen.cpp)
+    target_compile_options(test_screen PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_screen PRIVATE axiom_game axiom_engine)
+    add_test(NAME ScreenHandling COMMAND test_screen)
 endif()

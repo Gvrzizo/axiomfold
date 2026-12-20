@@ -1,4 +1,8 @@
 #include "engine/render/GlesRenderer.h"
+#include "engine/render/SunShadow.h"
+#include "engine/render/DrawMesh.h"
+#include "LitShaders.h"
+#include "PrintShaders.h"
 
 #include <GLES3/gl3.h>
 
@@ -13,128 +17,6 @@
 namespace axiom::render {
 
 namespace {
-
-// Embedded GLSL ES 3.00 fallback (identical to assets/shaders/lit_manifold.{vert,frag})
-const char* kFallbackLitVert300 = R"(#version 300 es
-precision highp float;
-layout(location = 0) in vec3 a_position;
-layout(location = 1) in vec3 a_normal;
-layout(location = 2) in vec2 a_uv;
-layout(location = 3) in float a_cavityAO;
-uniform mat4 u_model;
-uniform mat4 u_view;
-uniform mat4 u_proj;
-uniform mat4 u_normalMat;
-uniform float u_curvatureK;
-out vec4 v_cellPos;
-out vec4 v_viewPos;
-out vec3 v_normal;
-out vec2 v_uv;
-out float v_ao;
-vec4 liftPointCK(float K, vec3 p) {
-    float r2 = dot(p, p);
-    float kr2 = K * r2;
-    if (abs(kr2) <= 1e-5) {
-        float sc = 1.0 - kr2 / 6.0 + (kr2 * kr2) / 120.0;
-        float ck = 1.0 - 0.5 * kr2 + (kr2 * kr2) / 24.0;
-        return vec4(p * sc, ck);
-    }
-    float r = sqrt(r2);
-    if (K > 0.0) {
-        float sk = sqrt(K);
-        return vec4(p * (sin(sk * r) / (sk * r)), cos(sk * r));
-    }
-    float sk = sqrt(-K);
-    return vec4(p * (sinh(sk * r) / (sk * r)), cosh(sk * r));
-}
-void main() {
-    vec4 local4 = (abs(u_curvatureK) > 1e-5) ? liftPointCK(u_curvatureK, a_position) : vec4(a_position, 1.0);
-    vec4 cellPos = u_model * local4;
-    vec4 viewPos = u_view * cellPos;
-    v_cellPos = cellPos;
-    v_viewPos = viewPos;
-    v_normal = normalize((u_normalMat * vec4(a_normal, 0.0)).xyz);
-    v_uv = a_uv;
-    v_ao = a_cavityAO;
-    gl_Position = u_proj * viewPos;
-}
-)";
-
-const char* kFallbackLitFrag300 = R"(#version 300 es
-precision highp float;
-in vec4 v_cellPos;
-in vec4 v_viewPos;
-in vec3 v_normal;
-in vec2 v_uv;
-in float v_ao;
-uniform vec3 u_baseColor;
-uniform vec3 u_gridColor;
-uniform vec3 u_emissiveColor;
-uniform vec4 u_gridParams;
-uniform vec3 u_materialParams;
-uniform float u_highlight;
-uniform vec3 u_ambientColor;
-uniform vec3 u_fogColor;
-uniform float u_fogDensity;
-uniform float u_curvatureK;
-uniform vec3 u_cameraPos;
-uniform int u_lightCount;
-uniform vec4 u_lightPosRange[4];
-uniform vec4 u_lightColorIntens[4];
-out vec4 o_color;
-float evalGridMask(vec2 metricUv, float spacing, float lineWidth) {
-    vec2 scaled = metricUv / max(spacing, 1e-3);
-    vec2 deriv = max(fwidth(scaled), vec2(1e-4));
-    vec2 distToLine = abs(fract(scaled - 0.5) - 0.5);
-    vec2 halfW = vec2(lineWidth * 0.5 / max(spacing, 1e-3));
-    vec2 aa = smoothstep(halfW + deriv * 1.25, max(halfW - deriv * 0.5, vec2(0.0)), distToLine);
-    return max(aa.x, aa.y);
-}
-void main() {
-    vec2 scaledUv = v_uv * u_gridParams.w;
-    float gridFactor = 0.0;
-    if (u_gridParams.z > 0.001) {
-        float major = evalGridMask(scaledUv, u_gridParams.x, u_gridParams.y);
-        float minor = evalGridMask(scaledUv, u_gridParams.x * 0.25, u_gridParams.y * 0.55) * 0.35;
-        gridFactor = clamp(max(major, minor) * u_gridParams.z, 0.0, 1.0);
-    }
-    vec3 albedo = mix(u_baseColor, u_gridColor, gridFactor);
-    vec3 litColor = albedo + u_emissiveColor;
-    if (u_materialParams.z < 0.5) {
-        vec3 N = normalize(v_normal);
-        vec3 P = v_cellPos.xyz / max(abs(v_cellPos.w), 1e-5);
-        vec3 V = normalize(u_cameraPos - P);
-        vec3 totalLight = u_ambientColor * (0.65 + 0.35 * N.y) * v_ao;
-        vec3 totalSpec = vec3(0.0);
-        for (int i = 0; i < 4; ++i) {
-            if (i >= u_lightCount) break;
-            vec3 Lvec = u_lightPosRange[i].xyz - P;
-            float dist = length(Lvec);
-            vec3 L = (dist > 1e-4) ? (Lvec / dist) : vec3(0.0, 1.0, 0.0);
-            float normD = clamp(dist / max(u_lightPosRange[i].w, 0.5), 0.0, 1.0);
-            float w = (1.0 - normD * normD);
-            float atten = (w * w) / (1.0 + 0.09 * dist + 0.032 * dist * dist);
-            float ndotl = max(dot(N, L), 0.0);
-            vec3 radiance = u_lightColorIntens[i].rgb * (u_lightColorIntens[i].a * atten);
-            totalLight += radiance * ndotl;
-            if (ndotl > 0.0 && u_materialParams.x > 0.001) {
-                vec3 H = normalize(L + V);
-                totalSpec += radiance * (pow(max(dot(N, H), 0.0), u_materialParams.y) * u_materialParams.x);
-            }
-        }
-        litColor = albedo * totalLight + totalSpec * v_ao + u_emissiveColor;
-        if (u_highlight > 0.001) {
-            float rim = pow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 2.2);
-            litColor += vec3(0.0, 0.90, 1.0) * (0.22 + 0.68 * rim) * u_highlight;
-        }
-    }
-    float viewDist = length(v_viewPos.xyz / max(abs(v_viewPos.w), 1e-5));
-    float fogFactor = clamp(1.0 - exp(-pow(viewDist * u_fogDensity, 1.45)), 0.0, 1.0);
-    vec3 finalRgb = mix(litColor, u_fogColor, fogFactor);
-    finalRgb = finalRgb / (vec3(1.0) + finalRgb * 0.16);
-    o_color = vec4(finalRgb, 1.0);
-}
-)";
 
 // Lightweight flat/portal/stencil/depth-reset shader (zero discard, zero gl_FragDepth!)
 const char* kPortalFlatVert300 = R"(#version 300 es
@@ -157,6 +39,120 @@ uniform vec4 u_flatColor;
 out vec4 o_color;
 void main() {
     o_color = u_flatColor;
+}
+)";
+
+// The same far-depth quad fills the main sky and the stencil-gated portal background.
+// Only the linear part of the inverse view transforms directions. Translation and
+// the oblique near plane must not shift the horizon.
+const char* kSkyVert300 = R"(#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_position;
+uniform mat4 u_rayBasis;
+out vec3 v_ray;
+void main() {
+    v_ray = mat3(u_rayBasis) * vec3(a_position.xy, 1.0);
+    gl_Position = vec4(a_position.xy, 1.0, 1.0);
+}
+)";
+
+const char* kSkyFrag300 = R"(#version 300 es
+precision highp float;
+in vec3 v_ray;
+uniform vec3 u_horizon;
+uniform vec3 u_sunDir;
+out vec4 o_color;
+
+// Periodic, angular ridges. Integer frequencies keep both ends of the panorama joined.
+float ridge(float u) {
+    vec4 crest = abs(fract(u * vec4(5.0, 13.0, 29.0, 83.0) +
+                           vec4(0.21, 0.53, 0.86, 0.47)) - 0.5);
+    return dot(crest, vec4(0.20, 0.083, 0.031, 0.011));
+}
+
+void main() {
+    vec3 ray = normalize(v_ray);
+    float h = max(ray.y, 0.0);
+    vec3 sky = mix(u_horizon, vec3(0.26, 0.54, 0.76), h * (1.85 - 0.85*h));
+    float facing = max(dot(ray, u_sunDir), 0.0);
+    float glow = facing*facing;
+    glow *= glow;
+    glow *= glow;
+    sky = mix(sky, vec3(1.0, 0.97, 0.87), 0.44*glow + 0.56*smoothstep(0.9993, 0.9997, facing));
+
+    if (ray.y < 0.22) {
+        // A continuous bearing on the perimeter of a diamond, without atan at the seam.
+        float x = ray.x / max(abs(ray.x) + abs(ray.z), 0.0001);
+        float u = (ray.z < 0.0 ? x : 2.0 - x) * 0.25;
+        float farLine = 0.027 + ridge(u + 0.062);
+        float nearLine = -0.022 + 0.85*ridge(u + 0.279);
+        float farMask = smoothstep(-0.002, 0.002, farLine - ray.y);
+        float nearMask = smoothstep(-0.0015, 0.0015, nearLine - ray.y);
+        float mist = smoothstep(0.0, 0.13, ray.y);
+        sky = mix(sky, vec3(0.52, 0.67, 0.78), farMask * mist * 0.52);
+        sky = mix(sky, vec3(0.35, 0.52, 0.65), nearMask * mist * 0.58);
+        sky = mix(sky, vec3(0.54, 0.71, 0.78), smoothstep(0.0, 0.44, -ray.y));
+    }
+    o_color = vec4(sky, 1.0);
+}
+)";
+
+Vec4f interactionTint(const Entity& e) {
+    const float s = std::clamp(e.feedbackStrength, 0.0f, 1.0f);
+    switch (e.feedback) {
+        case InteractionFeedback::Hover:   return {1.00f, 0.88f, 0.48f, 0.53f*s};
+        case InteractionFeedback::Held:    return {1.00f, 0.98f, 0.77f, 0.95f*s};
+        case InteractionFeedback::Blocked: return {0.98f, 0.41f, 0.12f, 0.78f*s};
+        case InteractionFeedback::Release: return {1.00f, 0.79f, 0.32f, 0.66f*s};
+        case InteractionFeedback::Lost:    return {0.27f, 0.42f, 0.55f, 0.72f*s};
+        case InteractionFeedback::None:    return {0, 0, 0, 0};
+    }
+    return {0, 0, 0, 0};
+}
+
+// The plate projects the same slopes from the actual eye. Its useful field
+// is a band around the observer, so overhead cornices and underwater piers
+// don't fill the instrument with overlapping lines.
+const char* kSurveyVert = R"(#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_position;
+uniform mat4 u_mvp;
+uniform mat4 u_model;
+uniform vec3 u_eye;
+out vec3 v_delta;
+void main() {
+    vec4 p = vec4(a_position, 1.0);
+    gl_Position = u_mvp * p;
+    v_delta = (u_model * p).xyz - u_eye;
+}
+)";
+
+const char* kSurveyFrag = R"(#version 300 es
+precision highp float;
+in vec3 v_delta;
+uniform float u_ink;
+out vec4 o_color;
+void main() {
+    // A polished surface catches the sky at grazing angles. From the
+    // measuring position the reflection retreats to the edge of the lens.
+    if (u_ink < 0.0) {
+        vec3 normal = normalize(cross(dFdx(v_delta), dFdy(v_delta)));
+        vec3 ray = normalize(v_delta);
+        vec3 r = reflect(ray,normal);
+        float rim = 1.0 - min(1.0,abs(dot(ray,normal)));
+        float horizon = smoothstep(-0.15,0.31,r.y);
+        float band = r.x + 0.53 * r.y - 0.70 * r.z;
+        float gleam = 1.0 - smoothstep(0.016,0.033,abs(band));
+        gleam += 0.54 * (1.0 - smoothstep(0.003,0.009,abs(band - 0.052)));
+        vec3 sky = mix(vec3(0.12,0.52,0.56), vec3(0.79,0.93,1.0),horizon);
+        vec3 glass = mix(vec3(0.018,0.079,0.12), sky, rim * (0.65 * rim + 0.25 * gleam));
+        o_color = vec4(glass, -u_ink);
+        return;
+    }
+    float focus = (1.0 - smoothstep(12.8, 16.0, length(v_delta))) *
+                  (1.0 - smoothstep(0.95, 1.42, abs(v_delta.y)));
+    o_color = vec4(mix(vec3(0.30, 0.87, 0.82), vec3(1.0, 0.93, 0.63), u_ink),
+                   focus * mix(0.22, 1.0, u_ink));
 }
 )";
 
@@ -322,11 +318,139 @@ struct GpuMeshBuffer {
     GLuint vbo = 0;
     GLuint ibo = 0;
     GLuint wireIbo = 0;
+    GLuint surveyIbo = 0;
+    uint32_t surveyIndexCount = 0;
+    uint32_t surveyFillCount = 0;
+    bool surveyReady = false;
     uint32_t wireIndexCount = 0;
+    uint32_t structureIndexCount = 0;
+    bool structureEdgesReady = false;
+    bool hasPalette = false;
+    std::vector<math::AABB> partBounds;
+    bool allIndicesUsed = false;
     uint32_t uploadedGeneration = 0;
 };
 
+struct SunMap {
+    GLuint texture = 0;
+    uint32_t size = 0;
+    Mat4d cellToSun = Mat4d::identity();
+    bool fixedProjection = false;
+    Vec3d direction{};
+    std::vector<SunCaster> casters;
+};
+
+// Resources owned only by the optional print path. Use immutable textures so
+// the per-pixel fetches always address precisely the current drawable.
+struct PrintPass {
+    GLuint relief = 0, plate = 0;
+    GLuint fbo = 0, normal = 0, depth = 0, tags = 0;
+    GLint calm, reliefCalm;
+    GLint model, tag, view, lens, seam, secondCenter, secondHalf;
+    int width = 0, height = 0;
+    GLint vp, time, pigment, rays, eye, clip, clock, style, center, halfSize, sun, light, direction;
+
+    void releaseTarget() {
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        if (normal) glDeleteTextures(1, &normal);
+        if (depth) glDeleteTextures(1, &depth);
+        if (tags) glDeleteTextures(1, &tags);
+        fbo = normal = depth = tags = 0;
+    }
+
+    void shutdown() {
+        releaseTarget();
+        if (relief) glDeleteProgram(relief);
+        if (plate) glDeleteProgram(plate);
+        relief = plate = 0;
+    }
+
+    bool prepare(int w, int h) {
+        if (!relief) {
+            relief = linkGlProgram(kPrintVertex, kPrintFragment, false, false);
+            plate = linkGlProgram(kPlateVertex, kPlateFragment, false, false);
+            if (!relief || !plate) {
+                shutdown();
+                return false;
+            }
+            calm = glGetUniformLocation(plate, "uQuiet");
+            reliefCalm = glGetUniformLocation(relief, "uQuiet");
+            model = glGetUniformLocation(relief, "uModel");
+            tag = glGetUniformLocation(relief, "uView");
+            seam = glGetUniformLocation(relief, "uSeam");
+            view = glGetUniformLocation(plate, "uView");
+            lens = glGetUniformLocation(plate, "uLens");
+            vp = glGetUniformLocation(relief, "uVP");
+            time = glGetUniformLocation(relief, "uTime");
+            pigment = glGetUniformLocation(relief, "uPigment");
+            rays = glGetUniformLocation(plate, "uRays");
+            eye = glGetUniformLocation(plate, "uEye");
+            clip = glGetUniformLocation(plate, "uClip");
+            clock = glGetUniformLocation(plate, "uTime");
+            style = glGetUniformLocation(plate, "uStyle");
+            center = glGetUniformLocation(plate, "uCenter");
+            halfSize = glGetUniformLocation(plate, "uHalf");
+            secondCenter = glGetUniformLocation(plate, "uSecondCenter");
+            secondHalf = glGetUniformLocation(plate, "uSecondHalf");
+            sun = glGetUniformLocation(plate, "uDisc");
+            light = glGetUniformLocation(plate, "uLight");
+            direction = glGetUniformLocation(plate, "uDirection");
+            glUseProgram(plate);
+            glUniform1i(glGetUniformLocation(plate, "uViews"), 3);
+            glUniform1i(glGetUniformLocation(plate, "uNormal"), 0);
+            glUniform1i(glGetUniformLocation(plate, "uDepth"), 1);
+            glUniform1i(glGetUniformLocation(plate, "uShadow"), 2);
+        }
+        if (fbo && w == width && h == height) return true;
+        releaseTarget();
+        width = w;
+        height = h;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        auto attach = [&](GLuint& texture, GLenum format, GLenum target) {
+            glGenTextures(1, &texture);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexStorage2D(GL_TEXTURE_2D, 1, format, w, h);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, target, GL_TEXTURE_2D, texture, 0);
+        };
+        attach(normal, GL_RGBA8, GL_COLOR_ATTACHMENT0);
+        attach(tags, GL_R8, GL_COLOR_ATTACHMENT1);
+        attach(depth, GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL_ATTACHMENT);
+        const GLenum buffers[]={GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1};
+        glDrawBuffers(2,buffers);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        const bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (!ok) {
+            std::fprintf(stderr, "[GlesRenderer] Cannot create print target %dx%d.\n", w, h);
+            releaseTarget();
+        }
+        return ok;
+    }
+};
+
 struct GlesRenderer::Impl {
+    PrintPass print;
+    std::unordered_map<CellId, SunMap> sunMaps;
+    std::vector<SunCaster> nextCasters;
+    GLuint skyProg = 0;
+    GLuint surveyProg = 0;
+    GLint surveyMvp = -1, surveyModel = -1, surveyEye = -1;
+    GLint surveyInk = -1;
+    float surveyWidth = 1;
+    GLint locSkyBasis = -1;
+    GLint locSkyHorizon = -1;
+    GLint locSkySun = -1;
+    GLint locFeedback = -1;
+    GLint locSun = -1;
+    GLint locDrawing = -1;
+    GLint locFinishes = -1;
+    GLint locPalette = -1;
+    GLint locContacts = -1, locContactCount = -1;
+    GLint locShadowTexel = -1;
+    GLint locCellToSun = -1;
     GLuint litProg = 0;
     GLint locModel = -1;
     GLint locView = -1;
@@ -362,9 +486,12 @@ struct GlesRenderer::Impl {
 
     std::unordered_map<MeshId, GpuMeshBuffer> meshCache;
 
-    void ensureMeshUploaded(const MeshResource& res, int glMajor) {
+    std::vector<DrawVertex> drawVertices;
+    void ensureMeshUploaded(const WorldState& world, const MeshResource& res, int glMajor,
+                            bool wireframe = false, bool structure = false) {
         GpuMeshBuffer& gpu = meshCache[res.id];
-        if (gpu.uploadedGeneration == res.generation && gpu.vbo != 0) {
+        if (gpu.uploadedGeneration == res.generation && gpu.vbo != 0 &&
+            (!structure || gpu.structureEdgesReady) && (!wireframe || gpu.wireIndexCount)) {
             return;
         }
         if (gpu.vbo == 0) {
@@ -379,26 +506,30 @@ struct GlesRenderer::Impl {
         if (glMajor >= 3 && gpu.vao != 0) {
             glBindVertexArray(gpu.vao);
         }
+        gpu.hasPalette = prepareDrawVertices(world, res.data, drawVertices);
         glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
         glBufferData(
             GL_ARRAY_BUFFER,
-            static_cast<GLsizeiptr>(res.data.vertices.size() * sizeof(geometry::Vertex)),
-            res.data.vertices.data(),
+            static_cast<GLsizeiptr>(drawVertices.size() * sizeof(DrawVertex)),
+            drawVertices.data(),
             GL_STATIC_DRAW
         );
 
         glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(geometry::Vertex),
-                              reinterpret_cast<const void*>(offsetof(geometry::Vertex, position)));
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                              reinterpret_cast<const void*>(offsetof(DrawVertex, position)));
         glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(geometry::Vertex),
-                              reinterpret_cast<const void*>(offsetof(geometry::Vertex, normal)));
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                              reinterpret_cast<const void*>(offsetof(DrawVertex, normal)));
         glEnableVertexAttribArray(2);
-        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(geometry::Vertex),
-                              reinterpret_cast<const void*>(offsetof(geometry::Vertex, uv)));
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                              reinterpret_cast<const void*>(offsetof(DrawVertex, uv)));
         glEnableVertexAttribArray(3);
-        glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(geometry::Vertex),
-                              reinterpret_cast<const void*>(offsetof(geometry::Vertex, cavityAO)));
+        glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                              reinterpret_cast<const void*>(offsetof(DrawVertex, cavityAO)));
+        glEnableVertexAttribArray(4);
+        glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                              reinterpret_cast<const void*>(offsetof(DrawVertex, finish)));
 
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.ibo);
         glBufferData(
@@ -412,27 +543,45 @@ struct GlesRenderer::Impl {
             glBindVertexArray(0);
         }
 
-        // Build wireframe edge index list for Architect inspection mode.
-        std::vector<uint32_t> wireIndices;
-        wireIndices.reserve(res.data.indices.size() * 2);
-        for (size_t i = 0; i + 2 < res.data.indices.size(); i += 3) {
-            const uint32_t a = res.data.indices[i + 0];
-            const uint32_t b = res.data.indices[i + 1];
-            const uint32_t c = res.data.indices[i + 2];
-            wireIndices.push_back(a); wireIndices.push_back(b);
-            wireIndices.push_back(b); wireIndices.push_back(c);
-            wireIndices.push_back(c); wireIndices.push_back(a);
+        // A material range can be much smaller than its building, especially through
+        // a narrow portal. Compute its local bounds once, alongside the GPU upload.
+        gpu.partBounds.assign(res.data.subMeshes.size(), {});
+        size_t nextIndex = 0;
+        gpu.allIndicesUsed = true;
+        for (size_t i = 0; i < res.data.subMeshes.size(); ++i) {
+            const auto& part = res.data.subMeshes[i];
+            gpu.allIndicesUsed &= part.indexOffset == nextIndex;
+            nextIndex = static_cast<size_t>(part.indexOffset) + part.indexCount;
+            for (size_t j = part.indexOffset; j < nextIndex && j < res.data.indices.size(); ++j) {
+                const auto idx = res.data.indices[j];
+                if (idx < res.data.vertices.size()) gpu.partBounds[i].expand(res.data.vertices[idx].position);
+            }
         }
-        gpu.wireIndexCount = static_cast<uint32_t>(wireIndices.size());
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.wireIbo);
-        glBufferData(
-            GL_ELEMENT_ARRAY_BUFFER,
-            static_cast<GLsizeiptr>(wireIndices.size() * sizeof(uint32_t)),
-            wireIndices.data(),
-            GL_STATIC_DRAW
-        );
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        gpu.allIndicesUsed &= nextIndex == res.data.indices.size();
 
+        // No permanent 2x triangle index list in normal play. A request
+        // for one type of line work does not also upload the other type.
+        gpu.wireIndexCount = gpu.structureIndexCount = 0;
+        gpu.structureEdgesReady = structure;
+        if (wireframe || structure) {
+            std::vector<uint32_t> lines;
+            if (wireframe) {
+                const auto& ids = res.data.indices;
+                lines.reserve(ids.size() * 2);
+                for (size_t i = 0; i + 2 < ids.size(); i += 3)
+                    lines.insert(lines.end(), {ids[i],ids[i+1],ids[i+1],ids[i+2],ids[i+2],ids[i]});
+                gpu.wireIndexCount = lines.size();
+            }
+            if (structure) {
+                const auto folds = res.data.structuralEdges();
+                gpu.structureIndexCount = folds.size();
+                lines.insert(lines.end(), folds.begin(), folds.end());
+            }
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.wireIbo);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, lines.size() * sizeof(uint32_t), lines.data(), GL_STATIC_DRAW);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        }
+        gpu.surveyReady = false;
         gpu.uploadedGeneration = res.generation;
     }
 };
@@ -462,6 +611,24 @@ bool GlesRenderer::init(int glMajorVersion, const std::string& vertShaderPath, c
     if (!impl_->litProg) {
         return false;
     }
+    impl_->surveyProg = linkGlProgram(kSurveyVert, kSurveyFrag, false, false);
+    if (!impl_->surveyProg) return false;
+    impl_->surveyMvp = glGetUniformLocation(impl_->surveyProg, "u_mvp");
+    impl_->surveyModel = glGetUniformLocation(impl_->surveyProg, "u_model");
+    impl_->surveyEye = glGetUniformLocation(impl_->surveyProg, "u_eye");
+    impl_->surveyInk = glGetUniformLocation(impl_->surveyProg, "u_ink");
+    GLfloat widths[2]{};
+    glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, widths);
+    impl_->surveyWidth = std::clamp(2.f, widths[0], widths[1]);
+    impl_->locFeedback = glGetUniformLocation(impl_->litProg, "u_feedback");
+    impl_->locSun = glGetUniformLocation(impl_->litProg, "u_sun");
+    impl_->locDrawing = glGetUniformLocation(impl_->litProg, "u_drawing");
+    impl_->locPalette = glGetUniformLocation(impl_->litProg, "u_usePalette");
+    impl_->locFinishes = glGetUniformLocation(impl_->litProg, "u_finishes[0]");
+    impl_->locContacts = glGetUniformLocation(impl_->litProg, "u_contacts[0]");
+    impl_->locContactCount = glGetUniformLocation(impl_->litProg, "u_contactCount");
+    impl_->locShadowTexel = glGetUniformLocation(impl_->litProg, "u_shadowTexel");
+    impl_->locCellToSun = glGetUniformLocation(impl_->litProg, "u_cellToSun");
     impl_->locModel = glGetUniformLocation(impl_->litProg, "u_model");
     impl_->locView = glGetUniformLocation(impl_->litProg, "u_view");
     impl_->locProj = glGetUniformLocation(impl_->litProg, "u_proj");
@@ -523,14 +690,22 @@ bool GlesRenderer::init(int glMajorVersion, const std::string& vertShaderPath, c
 
 void GlesRenderer::shutdown() {
     if (!impl_) return;
+    impl_->print.shutdown();
     for (auto& kv : impl_->meshCache) {
         GpuMeshBuffer& b = kv.second;
         if (b.vao) glDeleteVertexArrays(1, &b.vao);
         if (b.vbo) glDeleteBuffers(1, &b.vbo);
         if (b.ibo) glDeleteBuffers(1, &b.ibo);
         if (b.wireIbo) glDeleteBuffers(1, &b.wireIbo);
+        if (b.surveyIbo) glDeleteBuffers(1, &b.surveyIbo);
     }
     impl_->meshCache.clear();
+    for (auto& entry : impl_->sunMaps) glDeleteTextures(1, &entry.second.texture);
+    impl_->sunMaps.clear();
+    if (impl_->skyProg) glDeleteProgram(impl_->skyProg);
+    impl_->skyProg = 0;
+    if (impl_->surveyProg) glDeleteProgram(impl_->surveyProg);
+    impl_->surveyProg = 0;
 
     if (impl_->dynamicVao) glDeleteVertexArrays(1, &impl_->dynamicVao);
     if (impl_->dynamicVbo) glDeleteBuffers(1, &impl_->dynamicVbo);
@@ -544,6 +719,128 @@ void GlesRenderer::shutdown() {
     impl_->litProg = impl_->portalProg = impl_->hudProg = 0;
 }
 
+void GlesRenderer::prepareDaylight(const WorldState& world, const Mat4d* cityProjection) {
+    auto wantsMap = [&](const Cell& cell) {
+        return cell.daylight && cell.sunShadowSize && glMajor_ >= 3 && std::abs(cell.curvatureK) < 1e-8;
+    };
+    for (auto it = impl_->sunMaps.begin(); it != impl_->sunMaps.end();) {
+        if (it->first >= world.cells.size() || !wantsMap(world.cells[it->first])) {
+            glDeleteTextures(1, &it->second.texture);
+            it = impl_->sunMaps.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& cell : world.cells) {
+        if (!cell.daylight) continue;
+        if (!impl_->skyProg) {
+            impl_->skyProg = linkGlProgram(kSkyVert300, kSkyFrag300, false, false);
+            if (impl_->skyProg) {
+                impl_->locSkyBasis = glGetUniformLocation(impl_->skyProg, "u_rayBasis");
+                impl_->locSkyHorizon = glGetUniformLocation(impl_->skyProg, "u_horizon");
+                impl_->locSkySun = glGetUniformLocation(impl_->skyProg, "u_sunDir");
+            }
+        }
+        if (!wantsMap(cell)) continue;
+        const auto* projection = cell.id==0 ? cityProjection : nullptr;
+        auto& map = impl_->sunMaps[cell.id];
+        const auto dir = sunDirection(cell);
+        const auto size = std::clamp(cell.sunShadowSize, 64u, 2048u);
+        collectSunCasters(world, cell, impl_->nextCasters);
+        if (map.size == size && (map.direction - dir).lengthSq() < 1e-14 &&
+            map.fixedProjection == (projection != nullptr) &&
+            (!projection || map.cellToSun.m == projection->m) &&
+            map.casters == impl_->nextCasters) continue;
+
+        // Only changes to real casters, light or resolution require a pass.
+        // The cache deliberately ignores camera, portal recursion and interaction tint.
+        map.casters.swap(impl_->nextCasters);
+        map.direction = dir;
+        map.size = size;
+        if (map.texture) glDeleteTextures(1, &map.texture);
+        map.texture = 0;
+        if (map.casters.empty()) continue;
+        map.fixedProjection = projection != nullptr;
+        map.cellToSun = projection ? *projection : fitSunProjection(world, dir, map.casters);
+        glGenTextures(1, &map.texture);
+        glBindTexture(GL_TEXTURE_2D, map.texture);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT16, size, size);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        GLuint fbo = 0;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, map.texture, 0);
+        const GLenum none = GL_NONE;
+        glDrawBuffers(1, &none);
+        glReadBuffer(GL_NONE);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            std::fprintf(stderr, "[GlesRenderer] No depth target for daylight in cell %u.\n", cell.id);
+            glDeleteTextures(1, &map.texture);
+            map.texture = 0;
+        } else {
+            glViewport(0, 0, size, size);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_STENCIL_TEST);
+            glDisable(GL_CULL_FACE);
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+            glDepthFunc(GL_LESS);
+            glClearDepthf(1.0f);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(projection ? .45f : 2.2f, 2.0f);
+            glUseProgram(impl_->portalProg);
+            glUniform1f(impl_->locPortalForceFar, 0.0f);
+            for (const auto& caster : map.casters) {
+                const auto& mesh = world.meshes[caster.mesh];
+                impl_->ensureMeshUploaded(world, mesh, glMajor_);
+                const auto mvp = (map.cellToSun * caster.model).toFloatArray();
+                glUniformMatrix4fv(impl_->locPortalMvp, 1, GL_FALSE, mvp.data());
+                glBindVertexArray(impl_->meshCache[caster.mesh].vao);
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.data.indices.size()), GL_UNSIGNED_INT, nullptr);
+                ++stats_.drawCalls;
+                stats_.trianglesSubmitted += static_cast<uint32_t>(mesh.data.triangleCount());
+            }
+            glBindVertexArray(0);
+            glDisable(GL_POLYGON_OFFSET_FILL);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+    }
+}
+
+void GlesRenderer::renderBackground(const Cell& cell, const Mat4d& view, const Mat4d& proj) {
+    if (cell.daylight && impl_->skyProg) {
+        glUseProgram(impl_->skyProg);
+        const auto basis = math::invert4x4(view) * math::scaleMatrix(1 / proj(0, 0), 1 / proj(1, 1), -1);
+        glUniformMatrix4fv(impl_->locSkyBasis, 1, GL_FALSE, basis.toFloatArray().data());
+        glUniform3f(impl_->locSkyHorizon, cell.fogColor.x, cell.fogColor.y, cell.fogColor.z);
+        const auto dir = Vec3f::fromDouble(sunDirection(cell));
+        glUniform3f(impl_->locSkySun, dir.x, dir.y, dir.z);
+    } else {
+        glUseProgram(impl_->portalProg);
+        glUniform1f(impl_->locPortalForceFar, 1.0f);
+        glUniform4f(impl_->locPortalFlatColor, cell.fogColor.x, cell.fogColor.y, cell.fogColor.z, 1.0f);
+    }
+
+    if (glMajor_ >= 3) glBindVertexArray(impl_->ndcQuadVao);
+    else {
+        glBindBuffer(GL_ARRAY_BUFFER, impl_->ndcQuadVbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+    }
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    ++stats_.drawCalls;
+    stats_.trianglesSubmitted += 2;
+}
+
 void GlesRenderer::renderCellEntities(
     const WorldState& world,
     CellId cellId,
@@ -552,14 +849,27 @@ void GlesRenderer::renderCellEntities(
     const Vec3d& camPosInCell,
     int parity,
     EntityId ignoreEntityId,
-    bool architecturalCutaway
+    bool architecturalCutaway,
+    ViewClip clip, int stencilDepth
 ) {
     if (cellId >= world.cells.size()) {
         return;
     }
     const Cell& cell = world.cells[cellId];
+    const Mat4d viewProjection = proj * view;
 
     glUseProgram(impl_->litProg);
+    const auto sun = Vec3f::fromDouble(sunDirection(cell));
+    glUniform4f(impl_->locSun, sun.x, sun.y, sun.z, cell.daylight ? 1.0f : 0.0f);
+    glUniform1i(impl_->locDrawing, structureDrawing_);
+    const auto map = impl_->sunMaps.find(cellId);
+    if (map != impl_->sunMaps.end() && map->second.texture) {
+        glBindTexture(GL_TEXTURE_2D, map->second.texture);
+        glUniformMatrix4fv(impl_->locCellToSun, 1, GL_FALSE, map->second.cellToSun.toFloatArray().data());
+        glUniform1f(impl_->locShadowTexel, 1.0f / map->second.size);
+    } else {
+        glUniform1f(impl_->locShadowTexel, 0.0f);
+    }
     const auto viewF = view.toFloatArray();
     const auto projF = proj.toFloatArray();
     glUniformMatrix4fv(impl_->locView, 1, GL_FALSE, viewF.data());
@@ -597,6 +907,21 @@ void GlesRenderer::renderCellEntities(
     }
 
     Material defaultMat{};
+    std::vector<Pane> panes;
+    std::array<ContactShadow, 3> shadows;
+    size_t shadowCount = 0;
+    if (cell.daylight && !structureDrawing_) {
+        for (const auto id : cell.entities) {
+            const auto& e = world.entities[id];
+            if (!e.visible || !e.grabbable || !e.collidable || e.meshId >= world.meshes.size()) continue;
+            const auto& bounds = world.meshes[e.meshId].localBounds;
+            if (!bounds.valid()) continue;
+            shadows[shadowCount++] = ContactShadow::of(e, bounds);
+            if (shadowCount == shadows.size()) break;
+        }
+    }
+    int currentCount = 0;
+    glUniform1i(impl_->locContactCount, 0);
 
     for (EntityId eid : cell.entities) {
         if (eid == ignoreEntityId || eid >= world.entities.size()) {
@@ -623,50 +948,98 @@ void GlesRenderer::renderCellEntities(
             continue;
         }
 
-        impl_->ensureMeshUploaded(meshRes, glMajor_);
+        const Mat4d model = ent.localModelMatrix();
+        const Mat4d mvp = viewProjection * model;
+        // Lifted CK surfaces are not bounded by the Euclidean transforms of their corners.
+        if (cell.curvatureK == 0 && clip.excludes(meshRes.localBounds, mvp)) continue;
+        impl_->ensureMeshUploaded(world, meshRes, glMajor_, wireframeOverlay_, structureDrawing_);
         const GpuMeshBuffer& gpu = impl_->meshCache[ent.meshId];
 
         const int effectiveParity = parity * ent.pose.parity;
         glFrontFace((effectiveParity >= 0) ? GL_CCW : GL_CW);
 
-        const Mat4d model = ent.localModelMatrix();
         const Mat4d normalMat = math::invert4x4(model).transposed();
         const auto modelF = model.toFloatArray();
         const auto normF = normalMat.toFloatArray();
         glUniformMatrix4fv(impl_->locModel, 1, GL_FALSE, modelF.data());
         glUniformMatrix4fv(impl_->locNormalMat, 1, GL_FALSE, normF.data());
         glUniform1f(impl_->locHighlight, ent.castHighlight ? 1.0f : 0.0f);
+        if (cell.daylight) {
+            const auto tint = interactionTint(ent);
+            glUniform4f(impl_->locFeedback, tint.x, tint.y, tint.z, tint.w);
+            int count = 0;
+            if (shadowCount && !ent.backdrop && !ent.grabbable) {
+                const auto receiver = ContactShadow::of(ent, meshRes.localBounds);
+                float contacts[24];
+                for (size_t i = 0; i < shadowCount; ++i) {
+                    const auto& item = shadows[i];
+                    if (!item.reaches(receiver)) continue;
+                    float* p = contacts + count * 8;
+                    p[0] = item.foot.x; p[1] = item.foot.z; p[2] = item.foot.y; p[3] = item.scale;
+                    p[4] = item.axis.x; p[5] = item.axis.z; p[6] = item.half.x; p[7] = item.half.z;
+                    ++count;
+                }
+                if (count) glUniform4fv(impl_->locContacts, count * 2, contacts);
+            }
+            if (count != currentCount) glUniform1i(impl_->locContactCount, currentCount = count);
+        }
 
         if (glMajor_ >= 3 && gpu.vao != 0) {
             glBindVertexArray(gpu.vao);
         } else {
             glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
             glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(geometry::Vertex),
-                                  reinterpret_cast<const void*>(offsetof(geometry::Vertex, position)));
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                                  reinterpret_cast<const void*>(offsetof(DrawVertex, position)));
             glEnableVertexAttribArray(1);
-            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(geometry::Vertex),
-                                  reinterpret_cast<const void*>(offsetof(geometry::Vertex, normal)));
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                                  reinterpret_cast<const void*>(offsetof(DrawVertex, normal)));
             glEnableVertexAttribArray(2);
-            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(geometry::Vertex),
-                                  reinterpret_cast<const void*>(offsetof(geometry::Vertex, uv)));
+            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                                  reinterpret_cast<const void*>(offsetof(DrawVertex, uv)));
             glEnableVertexAttribArray(3);
-            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(geometry::Vertex),
-                                  reinterpret_cast<const void*>(offsetof(geometry::Vertex, cavityAO)));
+            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                                  reinterpret_cast<const void*>(offsetof(DrawVertex, cavityAO)));
+            glEnableVertexAttribArray(4);
+            glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                                  reinterpret_cast<const void*>(offsetof(DrawVertex, finish)));
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.ibo);
         }
 
         const float metricUvScale = static_cast<float>(ent.pose.uniformScale);
 
         auto bindMaterialUniforms = [&](const Material& mat) {
+            if (structureDrawing_ && !mat.surveyGlass) {
+                glUniform3f(impl_->locBaseColor, 0.74f, 0.76f, 0.70f);
+                glUniform3f(impl_->locEmissive, 0.16f, 0.16f, 0.15f);
+                glUniform4f(impl_->locGridParams, 1, 0, 0, 1);
+                glUniform4f(impl_->locMatParams, 0, 1, 0, mat.horizonRadius);
+                return;
+            }
             glUniform3f(impl_->locBaseColor, mat.baseColor.x, mat.baseColor.y, mat.baseColor.z);
             glUniform3f(impl_->locGridColor, mat.gridColor.x, mat.gridColor.y, mat.gridColor.z);
             glUniform3f(impl_->locEmissive, mat.emissiveColor.x, mat.emissiveColor.y, mat.emissiveColor.z);
             glUniform4f(impl_->locGridParams, mat.gridSpacing, mat.gridLineWidth, mat.gridStrength, metricUvScale);
-            glUniform3f(impl_->locMatParams, mat.specularStrength, mat.shininess, mat.unlit ? 1.0f : 0.0f);
+            glUniform4f(impl_->locMatParams, mat.specularStrength, mat.shininess, mat.unlit ? 1.0f : 0.0f,
+                        mat.horizonRadius);
         };
 
-        if (meshRes.data.subMeshes.empty()) {
+        if (structureDrawing_) {
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(1, 1);
+        }
+        const bool palette = cell.daylight && gpu.hasPalette && !structureDrawing_;
+        glUniform1i(impl_->locPalette, palette);
+        if (palette) {
+            glUniform3f(impl_->locEmissive, 0, 0, 0);
+            glUniform4f(impl_->locGridParams, 1, 0, 0, 1);
+            glUniform4f(impl_->locMatParams, 0, 36, 0, 0);
+            const auto n = static_cast<GLsizei>(meshRes.data.indices.size());
+            glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_INT, nullptr);
+            ++stats_.drawCalls;
+            stats_.trianglesSubmitted += n / 3;
+        } else if ((structureDrawing_ && gpu.allIndicesUsed && !ent.backdrop && !ent.grabbable) ||
+            meshRes.data.subMeshes.empty()) {
             const Material& mat = (ent.materialId < world.materials.size()) ? world.materials[ent.materialId] : defaultMat;
             bindMaterialUniforms(mat);
             const uint32_t idxCount = static_cast<uint32_t>(meshRes.data.indices.size());
@@ -674,8 +1047,9 @@ void GlesRenderer::renderCellEntities(
             ++stats_.drawCalls;
             stats_.trianglesSubmitted += idxCount / 3;
         } else {
-            for (const geometry::SubMesh& sm : meshRes.data.subMeshes) {
-                if (sm.indexCount == 0) continue;
+            for (size_t i = 0; i < meshRes.data.subMeshes.size(); ++i) {
+                const auto& sm = meshRes.data.subMeshes[i];
+                if (sm.indexCount == 0 || (cell.curvatureK == 0 && clip.excludes(gpu.partBounds[i], mvp))) continue;
                 MaterialId mid = ent.materialId;
                 if (!sm.materialName.empty() && sm.materialName != "default") {
                     const MaterialId namedId = world.findMaterialByName(sm.materialName);
@@ -684,6 +1058,11 @@ void GlesRenderer::renderCellEntities(
                     }
                 }
                 const Material& mat = (mid < world.materials.size()) ? world.materials[mid] : defaultMat;
+                if (mat.surveyGlass && glMajor_ >= 3 &&
+                    (ent.pose.frame.col(3).xyz() - camPosInCell).length() < 6 * ent.pose.uniformScale) {
+                    panes.push_back({eid, sm.indexOffset, sm.indexCount});
+                    continue;
+                }
                 bindMaterialUniforms(mat);
                 glDrawElements(
                     GL_TRIANGLES,
@@ -696,15 +1075,20 @@ void GlesRenderer::renderCellEntities(
             }
         }
 
-        if (wireframeOverlay_ && gpu.wireIndexCount > 0) {
+        if (structureDrawing_) glDisable(GL_POLYGON_OFFSET_FILL);
+        if ((wireframeOverlay_ && gpu.wireIndexCount) ||
+            (structureDrawing_ && !ent.backdrop && gpu.structureIndexCount)) {
             glUseProgram(impl_->portalProg);
-            const auto mvpF = (proj * view * model).toFloatArray();
+            const auto mvpF = mvp.toFloatArray();
             glUniformMatrix4fv(impl_->locPortalMvp, 1, GL_FALSE, mvpF.data());
             glUniform1f(impl_->locPortalForceFar, 0.0f);
-            glUniform4f(impl_->locPortalFlatColor, 0.0f, 0.90f, 1.0f, 1.0f);
+            if (structureDrawing_) glUniform4f(impl_->locPortalFlatColor, 0.17f, 0.24f, 0.31f, 1);
+            else glUniform4f(impl_->locPortalFlatColor, 0.0f, 0.90f, 1.0f, 1.0f);
             glDepthFunc(GL_LEQUAL);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.wireIbo);
-            glDrawElements(GL_LINES, static_cast<GLsizei>(gpu.wireIndexCount), GL_UNSIGNED_INT, nullptr);
+            const uintptr_t offset = structureDrawing_ ? gpu.wireIndexCount * sizeof(uint32_t) : 0;
+            const auto count = structureDrawing_ ? gpu.structureIndexCount : gpu.wireIndexCount;
+            glDrawElements(GL_LINES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, reinterpret_cast<const void*>(offset));
             if (glMajor_ >= 3 && gpu.vao != 0) {
                 // Rebind triangle IBO onto VAO so VAO state stays consistent!
                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.ibo);
@@ -715,14 +1099,112 @@ void GlesRenderer::renderCellEntities(
         }
     }
 
+    if (!panes.empty() && glMajor_ >= 3)
+        renderSurvey(world, cell, viewProjection, camPosInCell, panes, stencilDepth, clip, parity);
     if (glMajor_ >= 3) {
         glBindVertexArray(0);
     }
 }
 
+void GlesRenderer::renderSurvey(const WorldState& world, const Cell& cell, const Mat4d& vp,
+                                const Vec3d& camera, const std::vector<Pane>& panes, int depth,
+                                ViewClip clip, int parity) {
+    // Reuse bit 7 of D24S8 only between two portal operations. Keep a
+    // faint impression of the real arcade visible under the projected
+    // drawing. The rim and any closer foreground hide both ink and glass.
+    auto mark = [&](GLenum operation) {
+        const bool paint = operation == GL_REPLACE;
+        glColorMask(paint, paint, paint, paint);
+        glDepthMask(paint);
+        glDepthFunc(GL_LEQUAL);
+        glStencilMask(0x80);
+        glStencilFunc(GL_EQUAL, depth | 0x80, 0x7f);
+        glStencilOp(GL_KEEP, GL_KEEP, operation);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-1, -2);
+        glUseProgram(impl_->surveyProg);
+        glUniform3f(impl_->surveyEye, camera.x, camera.y, camera.z);
+        glUniform1f(impl_->surveyInk, structureDrawing_ ? -.85f : -.78f);
+        for (const auto& pane : panes) {
+            auto& e = world.entities[pane.entity];
+            const auto model = e.localModelMatrix();
+            glUniformMatrix4fv(impl_->surveyMvp, 1, GL_FALSE, (vp * model).toFloatArray().data());
+            glUniformMatrix4fv(impl_->surveyModel, 1, GL_FALSE, model.toFloatArray().data());
+            glBindVertexArray(impl_->meshCache.at(e.meshId).vao);
+            glFrontFace(parity * e.pose.parity >= 0 ? GL_CCW : GL_CW);
+            glDrawElements(GL_TRIANGLES, pane.count, GL_UNSIGNED_INT,
+                           reinterpret_cast<const void*>(pane.start * sizeof(uint32_t)));
+            ++stats_.drawCalls;
+            stats_.trianglesSubmitted += pane.count / 3;
+        }
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDepthMask(GL_FALSE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glStencilMask(0);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    };
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    mark(GL_REPLACE);
+    glStencilFunc(GL_EQUAL, depth | 0x80, 0xff);
+    glDepthFunc(GL_GREATER);
+    glLineWidth(impl_->surveyWidth);
+    for (auto id : cell.entities) {
+        const auto& e = world.entities[id];
+        if (!e.visible || !e.collidable || e.meshId >= world.meshes.size() ||
+            std::any_of(panes.begin(), panes.end(), [id](const Pane& p){ return p.entity == id; })) continue;
+        const auto& mesh = world.meshes[e.meshId];
+        const auto model = e.localModelMatrix();
+        const auto mvp = vp * model;
+        if (clip.excludes(mesh.localBounds, mvp)) continue;
+        const auto centre = mesh.localBounds.center();
+        const auto delta = (model * Vec4d{centre.x,centre.y,centre.z,1}).xyz() - camera;
+        const auto half = mesh.localBounds.halfExtents();
+        if (std::abs(delta.y) > 1.42 + half.y * e.pose.uniformScale * e.localScale.y ||
+            delta.length() > 16. + half.length() * e.pose.uniformScale * e.localScale.length()) continue;
+        auto it = impl_->meshCache.find(e.meshId);
+        if (it == impl_->meshCache.end()) continue;
+        auto& gpu = it->second;
+        glBindVertexArray(gpu.vao);
+        if (!gpu.surveyReady) {
+            // Reject slivers such as handrail caps. The rule depends only on
+            // geometry, not material, room, route or any solution state.
+            std::vector<uint32_t> indices;
+            const auto edges = mesh.data.structuralEdges(.80f, .12f, &indices);
+            gpu.surveyFillCount = indices.size();
+            indices.insert(indices.end(), edges.begin(), edges.end());
+            if (!gpu.surveyIbo) glGenBuffers(1, &gpu.surveyIbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.surveyIbo);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(uint32_t), indices.data(), GL_STATIC_DRAW);
+            gpu.surveyIndexCount = edges.size();
+            gpu.surveyReady = true;
+        } else glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.surveyIbo);
+        if (gpu.surveyIndexCount) {
+            glUniformMatrix4fv(impl_->surveyModel, 1, GL_FALSE, model.toFloatArray().data());
+            glUniformMatrix4fv(impl_->surveyMvp, 1, GL_FALSE, mvp.toFloatArray().data());
+            glUniform1f(impl_->surveyInk, 0);
+            glDrawElements(GL_TRIANGLES, gpu.surveyFillCount, GL_UNSIGNED_INT, nullptr);
+            glUniform1f(impl_->surveyInk, 1);
+            glDrawElements(GL_LINES, gpu.surveyIndexCount, GL_UNSIGNED_INT,
+                           reinterpret_cast<const void*>(gpu.surveyFillCount * sizeof(uint32_t)));
+            stats_.surveySegments += gpu.surveyIndexCount / 2;
+            stats_.trianglesSubmitted += gpu.surveyFillCount / 3;
+            stats_.drawCalls += 2;
+        }
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.ibo);
+    }
+    glLineWidth(1);
+    glDisable(GL_BLEND);
+    mark(GL_ZERO);
+    glStencilFunc(GL_EQUAL, depth, 0xff);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+}
+
 void GlesRenderer::renderPortalNode(
     const WorldState& world,
-    const VisiblePortalNode& node
+    const VisiblePortalNode& node,
+    const CameraRenderParams& camera, const PrintPortal* print
 ) {
     if (node.portalId >= world.portals.size()) {
         return;
@@ -734,64 +1216,29 @@ void GlesRenderer::renderPortalNode(
 
     ++stats_.visiblePortals;
 
-    // Build triangle fan (or extruded -Z Portal Pocket when camera is crossing within 3*nearDist)
-    // so OpenGL's near clip plane never clips away the portal stencil mask mid-crossing!
-    const size_t polyN = edge.localClipPolygon.size();
-    std::vector<Vec3f> portalTris;
-    if (node.usePortalPocket) {
-        constexpr float kPocketDepth = -0.16f;
-        portalTris.reserve((polyN - 2) * 3 + polyN * 6);
-        for (size_t i = 1; i + 1 < polyN; ++i) {
-            const Vec3f& a = edge.localClipPolygon[0];
-            const Vec3f& b = edge.localClipPolygon[i];
-            const Vec3f& c = edge.localClipPolygon[i + 1];
-            portalTris.push_back({a.x, a.y, kPocketDepth});
-            portalTris.push_back({b.x, b.y, kPocketDepth});
-            portalTris.push_back({c.x, c.y, kPocketDepth});
-        }
-        for (size_t i = 0; i < polyN; ++i) {
-            const Vec3f& a = edge.localClipPolygon[i];
-            const Vec3f& b = edge.localClipPolygon[(i + 1) % polyN];
-            const Vec3f a0{a.x, a.y, 0.0f};
-            const Vec3f b0{b.x, b.y, 0.0f};
-            const Vec3f a1{a.x, a.y, kPocketDepth};
-            const Vec3f b1{b.x, b.y, kPocketDepth};
-            portalTris.push_back(a0);
-            portalTris.push_back(b0);
-            portalTris.push_back(b1);
-            portalTris.push_back(a0);
-            portalTris.push_back(b1);
-            portalTris.push_back(a1);
-        }
-    } else {
-        portalTris.reserve((polyN - 2) * 3);
-        for (size_t i = 1; i + 1 < polyN; ++i) {
-            portalTris.push_back(edge.localClipPolygon[0]);
-            portalTris.push_back(edge.localClipPolygon[i]);
-            portalTris.push_back(edge.localClipPolygon[i + 1]);
-        }
-    }
-
-    auto drawPortalPolygon = [&]() {
+    // The ordinary mask is already a convex fan. Only an opening that
+    // intersects the eye's near plane needs the split, depth-clamped mask.
+    const auto& mask = node.usePortalPocket ? node.pocketTriangles : edge.localClipPolygon;
+    const auto mode = node.usePortalPocket ? GL_TRIANGLES : GL_TRIANGLE_FAN;
+    auto drawPortalPolygon = [&](bool upload) {
         if (glMajor_ >= 3) glBindVertexArray(impl_->dynamicVao);
-        glBindBuffer(GL_ARRAY_BUFFER, impl_->dynamicVbo);
-        glBufferData(
-            GL_ARRAY_BUFFER,
-            static_cast<GLsizeiptr>(portalTris.size() * sizeof(Vec3f)),
-            portalTris.data(),
-            GL_STREAM_DRAW
-        );
-        glEnableVertexAttribArray(0);
-        glDisableVertexAttribArray(1);
-        glDisableVertexAttribArray(2);
-        glDisableVertexAttribArray(3);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vec3f), nullptr);
-        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(portalTris.size()));
+        if (upload || glMajor_ < 3) {
+            glBindBuffer(GL_ARRAY_BUFFER, impl_->dynamicVbo);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mask.size() * sizeof(Vec3f)),
+                         mask.data(), GL_STREAM_DRAW);
+            glEnableVertexAttribArray(0);
+            glDisableVertexAttribArray(1);
+            glDisableVertexAttribArray(2);
+            glDisableVertexAttribArray(3);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vec3f), nullptr);
+        }
+        glDrawArrays(mode, 0, static_cast<GLsizei>(mask.size()));
         ++stats_.drawCalls;
-        stats_.trianglesSubmitted += static_cast<uint32_t>(portalTris.size() / 3);
+        stats_.trianglesSubmitted += static_cast<uint32_t>(node.usePortalPocket ? mask.size() / 3 : mask.size() - 2);
     };
 
-    const auto parentMvpF = (node.parentProj * node.parentView * node.portalModelInParent).toFloatArray();
+    const auto parentMvpF = (node.usePortalPocket ? Mat4d::identity() :
+                             (print ? camera.projMatrix : node.parentProj) * node.parentView * node.portalModelInParent).toFloatArray();
     const int parentDepth = node.depth - 1;
     const int childDepth = node.depth;
 
@@ -811,7 +1258,7 @@ void GlesRenderer::renderPortalNode(
     glStencilMask(0xFF);
     glStencilFunc(GL_EQUAL, parentDepth, 0xFF);
     glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
-    drawPortalPolygon();
+    drawPortalPolygon(true);
 
     // Step 2: Reset tile depth to 1.0 (far plane) & clear background fog color ONLY on childDepth stencil pixels
     // inside scissorRect (PowerVR Red Line 5: zero mid-frame glClear!).
@@ -822,30 +1269,26 @@ void GlesRenderer::renderPortalNode(
     glStencilMask(0x00);
     glStencilFunc(GL_EQUAL, childDepth, 0xFF);
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-    glUniform1f(impl_->locPortalForceFar, 1.0f);
-    glUniform4f(impl_->locPortalFlatColor, dstCell.fogColor.x, dstCell.fogColor.y, dstCell.fogColor.z, 1.0f);
+    if (print) {
+        (*print)(node);
+    } else {
+        renderBackground(dstCell, node.dstView, node.dstObliqueProj);
 
-    if (glMajor_ >= 3) glBindVertexArray(impl_->ndcQuadVao);
-    else {
-        glBindBuffer(GL_ARRAY_BUFFER, impl_->ndcQuadVbo);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+        // Step 3: Render destination cell geometry with Lengyel oblique near-plane projection.
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        glDepthFunc(GL_LESS);
+        glDepthMask(GL_TRUE);
+        glStencilFunc(GL_EQUAL, childDepth, 0xFF);
+        const auto clip = ViewClip::scissor(node.scissorRect, camera.viewportWidth, camera.viewportHeight);
+        renderCellEntities(world, node.dstCell, node.dstView, node.dstObliqueProj, node.virtualCamPosInDst,
+                           node.parity, INVALID_ID, false, clip, childDepth);
+
     }
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    ++stats_.drawCalls;
-    stats_.trianglesSubmitted += 2;
-
-    // Step 3: Render destination cell geometry with Lengyel oblique near-plane projection.
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
-    glDepthFunc(GL_LESS);
-    glDepthMask(GL_TRUE);
-    glStencilFunc(GL_EQUAL, childDepth, 0xFF);
-    renderCellEntities(world, node.dstCell, node.dstView, node.dstObliqueProj, node.virtualCamPosInDst, node.parity, INVALID_ID);
 
     // Step 3b: Recursively render child portals (if maxPortalDepth > 1).
     for (const VisiblePortalNode& child : node.children) {
-        renderPortalNode(world, child);
+        renderPortalNode(world, child, camera, print);
         // Restore childDepth scissor after child recursion returns
         glScissor(node.scissorRect.x, node.scissorRect.y, node.scissorRect.w, node.scissorRect.h);
     }
@@ -855,15 +1298,18 @@ void GlesRenderer::renderPortalNode(
     glUniformMatrix4fv(impl_->locPortalMvp, 1, GL_FALSE, parentMvpF.data());
     glUniform1f(impl_->locPortalForceFar, 0.0f);
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-    glDepthMask(GL_TRUE);
+    // Illustration samples the nearest physical surface after recursion.
+    glDepthMask(print ? GL_FALSE : GL_TRUE);
     glDepthFunc(GL_ALWAYS);
     glDisable(GL_CULL_FACE);
     glStencilMask(0xFF);
     glStencilFunc(GL_EQUAL, childDepth, 0xFF);
     glStencilOp(GL_KEEP, GL_KEEP, GL_DECR);
-    drawPortalPolygon();
+    // Only a nested mask can have reused the dynamic buffer here.
+    drawPortalPolygon(!node.children.empty());
 
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
     glEnable(GL_CULL_FACE);
     glStencilMask(0x00);
@@ -973,7 +1419,19 @@ void GlesRenderer::renderFrame(
     stats_.drawCalls = 0;
     stats_.trianglesSubmitted = 0;
     stats_.visiblePortals = 0;
+    stats_.surveySegments = 0;
 
+    prepareDaylight(world);
+    float finishes[finishLimit * 4]{};
+    for (unsigned i = 0; i < std::min<size_t>(world.materials.size(), finishLimit); ++i) {
+        const auto& m = world.materials[i];
+        finishes[i*4] = m.baseColor.x;
+        finishes[i*4+1] = m.baseColor.y;
+        finishes[i*4+2] = m.baseColor.z;
+        finishes[i*4+3] = m.specularStrength;
+    }
+    glUseProgram(impl_->litProg);
+    glUniform4fv(impl_->locFinishes, finishLimit, finishes);
     glViewport(0, 0, camera.viewportWidth, camera.viewportHeight);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -999,6 +1457,14 @@ void GlesRenderer::renderFrame(
     glStencilFunc(GL_EQUAL, 0, 0xFF);
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
 
+    if (camera.cell < world.cells.size() && world.cells[camera.cell].daylight) {
+        glDisable(GL_CULL_FACE);
+        glDepthFunc(GL_ALWAYS);
+        renderBackground(world.cells[camera.cell], camera.viewMatrix, camera.projMatrix);
+        glDepthFunc(GL_LESS);
+        glEnable(GL_CULL_FACE);
+    }
+
     // 1. Render root cell (`stencil == 0`).
     renderCellEntities(
         world,
@@ -1014,7 +1480,7 @@ void GlesRenderer::renderFrame(
     // 2. Render visible Stencil Portals in the same default FBO pass.
     const std::vector<VisiblePortalNode> portalTree = PortalPass::collectVisiblePortals(world, camera);
     for (const VisiblePortalNode& rootPortal : portalTree) {
-        renderPortalNode(world, rootPortal);
+        renderPortalNode(world, rootPortal, camera);
     }
 
     glDisable(GL_SCISSOR_TEST);
@@ -1022,6 +1488,160 @@ void GlesRenderer::renderFrame(
 
     // 3. Render 2D HUD / crosshair / Architect overlay.
     renderHudPass(hud, camera.viewportWidth, camera.viewportHeight);
+}
+
+bool GlesRenderer::renderIllustration(const WorldState& world, const CameraRenderParams& camera,
+                                      const Illustration& print) {
+    const int w=camera.viewportWidth, h=camera.viewportHeight;
+    auto& pass=impl_->print;
+    if (glMajor_<3 || camera.cell>=world.cells.size() || print.charts.size()!=world.cells.size() ||
+        !pass.prepare(w,h)) return false;
+    stats_.drawCalls=stats_.trianglesSubmitted=stats_.visiblePortals=stats_.surveySegments=0;
+    prepareDaylight(world,&print.lightProjection);
+
+    // Preserve physical depth across the seam. R8 identifies the chart and
+    // virtual eye for each pixel, including sky, after the stencil unwinds.
+    struct View {
+        CellId cell;
+        Mat4d view;
+        math::IntRect rect;
+    };
+    std::vector<View> views;
+    glBindFramebuffer(GL_FRAMEBUFFER,pass.fbo);
+    glViewport(0,0,w,h);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glEnable(GL_STENCIL_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xff);
+    glStencilFunc(GL_EQUAL,0,0xff);
+    glStencilOp(GL_KEEP,GL_KEEP,GL_KEEP);
+    glDepthFunc(GL_LESS);
+    glClearStencil(0);
+    glClearDepthf(1.f);
+    glClearColor(0,0,0,0);
+    glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+
+    const auto draw=[&](CellId cell, const Mat4d& localView, math::IntRect rect, const PortalEdge* edge) {
+        const auto& chart=print.charts[cell];
+        const Mat4d view=localView*math::invert4x4(chart.toCity);
+        const auto vp=camera.projMatrix*view;
+        glUseProgram(pass.relief);
+        glUniform1f(pass.time,print.seconds);
+        glUniform1i(pass.reliefCalm,print.quiet);
+        glUniform1f(pass.tag,float(views.size()));
+        views.push_back({cell,view,rect});
+        Vec3d n{};
+        double offset=0;
+        if (edge) {
+            const auto frame=chart.toCity*edge->dstFrame;
+            n=frame.col(2).xyz();
+            offset=-n.dot(frame.col(3).xyz());
+            glUniform1f(pass.pigment,-2.f);
+            glBindVertexArray(0);
+            glDrawArrays(GL_TRIANGLES,0,3);
+            ++stats_.drawCalls;
+            ++stats_.trianglesSubmitted;
+        }
+        glDepthFunc(GL_LESS);
+        glUniform4f(pass.seam,n.x,n.y,n.z,offset);
+        const auto clip=ViewClip::scissor(rect,w,h);
+        for(const auto& group:world.cells) {
+            const auto& source=print.charts[group.id];
+            if(group.id!=cell && !(chart.exterior && source.exterior && chart.city==source.city)) continue;
+            for(auto id:group.entities) {
+                const auto& e=world.entities[id];
+                if(!e.visible || e.meshId>=world.meshes.size()) continue;
+                const auto& mesh=world.meshes[e.meshId];
+                auto model=source.toCity*e.localModelMatrix();
+                const auto mvp=vp*model;
+                if((e.castsSunShadow || e.backdrop || e.collidable) && clip.excludes(mesh.localBounds,mvp))
+                    continue;
+                impl_->ensureMeshUploaded(world,mesh,glMajor_);
+                const auto& gpu=impl_->meshCache[e.meshId];
+                glUniformMatrix4fv(pass.vp,1,GL_FALSE,mvp.toFloatArray().data());
+                glUniformMatrix4fv(pass.model,1,GL_FALSE,model.toFloatArray().data());
+                glUniform1f(pass.pigment,gpu.hasPalette ? -1.f : float(e.materialId));
+                glBindVertexArray(gpu.vao);
+                glDrawElements(GL_TRIANGLES,GLsizei(mesh.data.indices.size()),GL_UNSIGNED_INT,nullptr);
+                ++stats_.drawCalls;
+                stats_.trianglesSubmitted+=uint32_t(mesh.data.triangleCount());
+            }
+        }
+    };
+    draw(camera.cell,camera.viewMatrix,{0,0,w,h},nullptr);
+    const PrintPortal child=[&](const VisiblePortalNode& node) {
+        draw(node.dstCell,node.dstView,node.scissorRect,&world.portals[node.portalId]);
+    };
+    for(const auto& node:PortalPass::collectVisiblePortals(world,camera))
+        renderPortalNode(world,node,camera,&child);
+
+    // An exterior arch may also be seen across the city (e.g. with its
+    // sill vertical). Reproject that same gateway from this walking frame.
+    const auto& root=print.charts[camera.cell];
+    if(root.exterior) for(const auto& other:world.cells) {
+        const auto& chart=print.charts[other.id];
+        if(!chart.exposedEntrance || chart.city!=root.city || other.id==camera.cell) continue;
+        auto observer=camera;
+        observer.cell=other.id;
+        observer.viewMatrix=camera.viewMatrix*math::invert4x4(root.toCity)*chart.toCity;
+        observer.cameraPosInCell=math::invert4x4(observer.viewMatrix).col(3).xyz();
+        for(const auto& node:PortalPass::collectVisiblePortals(world,observer))
+            if(!print.charts[node.dstCell].exterior) renderPortalNode(world,node,observer,&child);
+    }
+
+    glBindVertexArray(0);
+    glBindFramebuffer(GL_FRAMEBUFFER,0);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_SCISSOR_TEST);
+    glUseProgram(pass.plate);
+    const auto& p=camera.projMatrix;
+    glUniform2f(pass.clip,float(camera.nearDist),float(camera.farDist));
+    glUniform1f(pass.clock,print.seconds);
+    glUniform1i(pass.calm,print.quiet);
+    glUniform1i(pass.style,int(print.plate));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D,pass.normal);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D,pass.depth);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D,pass.tags);
+    glActiveTexture(GL_TEXTURE2);
+    int index=0;
+    for(const auto& layer:views) {
+        const auto& chart=print.charts[layer.cell];
+        const auto lightCell=chart.exterior ? chart.city : layer.cell;
+        const auto shadow=impl_->sunMaps.find(lightCell);
+        if(shadow==impl_->sunMaps.end() || !shadow->second.texture) return false;
+        const auto inv=math::invert4x4(layer.view);
+        const auto rays=inv*math::scaleMatrix(1/p(0,0),1/p(1,1),-1);
+        const auto origin=inv.col(3).xyz();
+        const auto sun=sunDirection(world.cells[lightCell]);
+        const auto& box=layer.rect;
+        glScissor(box.x,box.y,box.w,box.h);
+        glUniform1f(pass.view,float(index++));
+        glUniform1i(pass.lens,int(chart.lens));
+        glUniformMatrix4fv(pass.rays,1,GL_FALSE,rays.toFloatArray().data());
+        glUniformMatrix4fv(pass.light,1,GL_FALSE,shadow->second.cellToSun.toFloatArray().data());
+        glUniform3f(pass.direction,sun.x,sun.y,sun.z);
+        glUniform3f(pass.eye,origin.x,origin.y,origin.z);
+        glUniform3f(pass.center,chart.center.x,chart.center.y,chart.center.z);
+        glUniform2f(pass.halfSize,chart.half.x,chart.half.y);
+        glUniform3f(pass.secondCenter,chart.secondCenter.x,chart.secondCenter.y,chart.secondCenter.z);
+        glUniform2f(pass.secondHalf,chart.secondHalf.x,chart.secondHalf.y);
+        glUniform4f(pass.sun,chart.solarSlope.x,chart.solarSlope.y,chart.solarRadius,chart.silhouetteZ);
+        glBindTexture(GL_TEXTURE_2D,shadow->second.texture);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        ++stats_.drawCalls;
+        ++stats_.trianglesSubmitted;
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glActiveTexture(GL_TEXTURE0);
+    return true;
 }
 
 bool GlesRenderer::captureFramebufferRgba8(int width, int height, std::vector<uint8_t>& outRgbaPixels) const {

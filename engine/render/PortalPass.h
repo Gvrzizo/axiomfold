@@ -27,7 +27,8 @@ struct VisiblePortalNode {
     CellId dstCell = 0;
     int depth = 1; // 1 = direct portal in camera's cell
     int parity = +1;
-    bool usePortalPocket = false; // Extrude -Z stencil pocket when camera eye < 3*nearDist from portal
+    bool usePortalPocket = false;
+    std::vector<Vec3f> pocketTriangles; // Near-straddling stencil mask in NDC, depth clamped at -1.
     math::IntRect scissorRect{};
     Mat4d parentView = Mat4d::identity();
     Mat4d parentProj = Mat4d::identity();
@@ -40,9 +41,8 @@ struct VisiblePortalNode {
 
 class PortalPass {
 public:
-    // Evaluates potentially visible active portals via 4D homogeneous clip-space Sutherland-Hodgman
-    // clipping, tight 2D screen-space scissor intersection (< 16 px^2 pruning), and Lengyel (2005)
-    // zero-discard oblique near-plane projection replacement.
+    // Clip each opening against the actual parent aperture and its oblique
+    // depth range. The stencil and opaque depth buffer resolve partial occlusion.
     static std::vector<VisiblePortalNode> collectVisiblePortals(
         const WorldState& world,
         const CameraRenderParams& camera

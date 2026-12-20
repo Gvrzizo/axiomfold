@@ -1,0 +1,8 @@
+#pragma once
+
+namespace axiom::render {
+inline constexpr char kPrintVertex[] = R"glsl(@PRINT_VERTEX@)glsl";
+inline constexpr char kPrintFragment[] = R"glsl(@PRINT_FRAGMENT@)glsl";
+inline constexpr char kPlateVertex[] = R"glsl(@PLATE_VERTEX@)glsl";
+inline constexpr char kPlateFragment[] = R"glsl(@PLATE_FRAGMENT@)glsl";
+}

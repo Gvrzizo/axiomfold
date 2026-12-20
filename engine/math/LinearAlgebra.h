@@ -93,6 +93,22 @@ struct AABB {
     Vec3f center() const { return valid() ? (min + max) * 0.5f : Vec3f{0.0f, 0.0f, 0.0f}; }
     Vec3f halfExtents() const { return valid() ? (max - min) * 0.5f : Vec3f{0.0f, 0.0f, 0.0f}; }
     float boundingRadius() const { return halfExtents().length(); }
+
+    // Bound an affine image with |M| times its half extents. Transforming
+    // all eight corners gives the same result. Retain double precision for
+    // contact near a threshold, including very small portal scales.
+    bool overlaps(const Mat4d& m, Vec3d lo, Vec3d hi) const {
+        if (!valid()) return false;
+        const Vec3d centre = (min.toDouble() + max.toDouble()) * .5;
+        const Vec3d h = (max.toDouble() - min.toDouble()) * .5;
+        const Vec3d c = (m * Vec4d{centre.x,centre.y,centre.z,1}).xyz();
+        auto radius = [&](int row) {
+            return std::abs(m(row,0))*h.x + std::abs(m(row,1))*h.y + std::abs(m(row,2))*h.z;
+        };
+        return c.x + radius(0) >= lo.x && c.x - radius(0) <= hi.x &&
+               c.y + radius(1) >= lo.y && c.y - radius(1) <= hi.y &&
+               c.z + radius(2) >= lo.z && c.z - radius(2) <= hi.z;
+    }
 };
 
 struct IntRect {

@@ -22,6 +22,7 @@ struct Platform::Impl {
     bool prevComboMode = false;
     bool prevComboShot = false;
     bool prevComboReset = false;
+    bool prevComboUndo = false;
     bool prevComboNext = false;
     bool prevComboPrev = false;
 };
@@ -215,6 +216,9 @@ void Platform::pollEvents(InputState& outInput) {
                         case SDLK_v:
                             outInput.toggleWireframePressed = true;
                             break;
+                        case SDLK_BACKSPACE:
+                            outInput.undoPressed = true;
+                            break;
                         case SDLK_r:
                             outInput.resetLevelPressed = true;
                             break;
@@ -253,8 +257,8 @@ void Platform::pollEvents(InputState& outInput) {
     if (keys[SDL_SCANCODE_S]) outInput.moveY -= 1.0f;
     if (keys[SDL_SCANCODE_W]) outInput.moveY += 1.0f;
 
-    if (keys[SDL_SCANCODE_Q]) outInput.zoomDelta -= 0.05f;
-    if (keys[SDL_SCANCODE_E]) outInput.zoomDelta += 0.05f;
+    if (keys[SDL_SCANCODE_Q]) outInput.zoomAxis -= 1.0f;
+    if (keys[SDL_SCANCODE_E]) outInput.zoomAxis += 1.0f;
 
     if (keys[SDL_SCANCODE_LEFT]) outInput.rotateYawInput -= 1.0f;
     if (keys[SDL_SCANCODE_RIGHT]) outInput.rotateYawInput += 1.0f;
@@ -270,7 +274,7 @@ void Platform::pollEvents(InputState& outInput) {
     outInput.mouseRightDown = (mouseMask & SDL_BUTTON(SDL_BUTTON_RIGHT)) != 0;
     outInput.mouseMiddleDown = (mouseMask & SDL_BUTTON(SDL_BUTTON_MIDDLE)) != 0;
 
-    bool rawGrabDown = outInput.mouseLeftDown;
+    bool rawGrabDown = outInput.mouseLeftDown || keys[SDL_SCANCODE_F];
     bool rawSecondaryDown = outInput.mouseRightDown;
     bool rawJumpDown = (keys[SDL_SCANCODE_SPACE] != 0);
 
@@ -287,7 +291,7 @@ void Platform::pollEvents(InputState& outInput) {
         outInput.moveY = std::clamp(outInput.moveY + ly, -1.0f, 1.0f);
         outInput.stickLookX = -rx;
         outInput.stickLookY = ry;
-        outInput.zoomDelta += (r2 - l2) * 0.08f;
+        outInput.zoomAxis = std::clamp(outInput.zoomAxis + r2 - l2, -1.f, 1.f);
 
         const bool selectHeld = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK) != 0;
         const bool fnHeld = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE) != 0;
@@ -310,18 +314,21 @@ void Platform::pollEvents(InputState& outInput) {
         const bool comboMode = selectHeld && l1Held;
         const bool comboShot = (fnHeld || selectHeld) && r1Held;
         const bool comboReset = selectHeld && yHeld;
+        const bool comboUndo = selectHeld && bHeld;
         const bool comboNext = selectHeld && dpRight;
         const bool comboPrev = selectHeld && dpLeft;
 
         if (comboMode && !impl_->prevComboMode) outInput.toggleCameraModePressed = true;
         if (comboShot && !impl_->prevComboShot) outInput.screenshotPressed = true;
         if (comboReset && !impl_->prevComboReset) outInput.resetLevelPressed = true;
+        if (comboUndo && !impl_->prevComboUndo) outInput.undoPressed = true;
         if (comboNext && !impl_->prevComboNext) outInput.nextLevelPressed = true;
         if (comboPrev && !impl_->prevComboPrev) outInput.prevLevelPressed = true;
 
         impl_->prevComboMode = comboMode;
         impl_->prevComboShot = comboShot;
         impl_->prevComboReset = comboReset;
+        impl_->prevComboUndo = comboUndo;
         impl_->prevComboNext = comboNext;
         impl_->prevComboPrev = comboPrev;
 

@@ -1,168 +1,101 @@
-# AXIOM // FOLD · 图形引擎架构与模块工程规范
+# AXIOM // FOLD · 引擎架构与技术边界
 
-本文档确立 **`AxiomEngine`** 自研非欧几里得图形引擎与 **《AXIOM // FOLD》** 游戏层的完整工程边界、数据结构契约、PowerVR GE8300 硬件级优化准则及渐进式里程碑路线。配套学术推导见 [RESEARCH.md](RESEARCH.md)，玩法与关卡设计见 [GAME_DESIGN.md](GAME_DESIGN.md)。
+## 课程与平台
 
----
+项目面向 Linux 桌面和 TrimUI Brick Pro（Allwinner A133P、PowerVR Rogue GE8300、1024×768@60Hz）。使用 C++17、SDL2 和 OpenGL ES，自研图形与几何内核。课程要求能解释实现过程，不引入现成游戏引擎、CSG 或模型导入库代替核心工作。依赖限制、仓库卫生、测试和签名约定见 [AGENTS.md](AGENTS.md)。
 
-## 1. 核心架构原则
+课程涉及基本体、墙门窗、NURBS 曲面、材质、光照与阴影、碰撞、动画、OBJ 导入导出、轨道观察和截图。已有实现和未覆盖的部分要分别说明。例如已有基本体、墙体开洞、OBJ/MTL 往返和截图，NURBS 求值、多帧动画及跨门阴影尚无完整实现。课程展示可以单独呈现技术细节，无需据此规定谜题、键位或展示顺序。正常游玩的要求见 [设计方向](GAME_DESIGN.md)。
 
-1. **零外部引擎依赖（100% 自研图形内核）**：严格遵守课程约束，不使用任何开源/商业游戏引擎或现成 CSG 引擎。平台层仅使用固件原生 **SDL 2.30.8**（窗口、输入、音频、时钟）与 **OpenGL ES 3.0 / 2.0**（直接调用 `libGLESv2.so.2` GPU 接口）；图像编解码仅在需要时引入单头文件 `stb_image / stb_image_write`。数学、几何建模、OBJ/MTL 双向编解码、NURBS 求值、流形空间图、可见性裁剪、渲染器与物理碰撞**全部自主实现**。
-2. **分段常曲率多胞体流形统一抽象（Unified Piecewise Constant-Curvature Manifold）**：将“拓扑传送门”、“非等距缩放门”、“莫比乌斯手性镜像门”与“双曲 $\mathbb{H}^3$ / 超球 $\mathbb{S}^3$ 内蕴弯曲空间”统一收敛于同一个 **`(CellId, ManifoldFrame4x4)`** 图结构与同一套 **Cayley-Klein 4×4 顶点着色器光栅管线**，拒绝为不同玩法堆砌互不兼容的特判补丁。
-3. **PowerVR Rogue GE8300 TBDR 硬件亲和优先**：针对实机 `4× Cortex-A53 + PowerVR GE8300 + 1024×768@60Hz` 窄带宽特征，以**单帧缓冲（Single-FBO）模板+裁剪框递归**、**零 `discard` 斜近裁面保全硬件 HSR** 及**帧末丢弃片上深度模板附件（`glInvalidateFramebuffer`）**作为不可动摇的渲染基线。
-4. **效果驱动引擎演进 + 内置造物台（Game-First + In-World Architect Overlay）**：主可执行程序 `axiomfold` 同时承载完整解谜流程与按 `SELECT + L1`（桌面 `F1`）呼出的**「公理造物台」**，在同一套运行时内自然覆盖建模、OBJ 导入导出、材质/光源实时编辑、Orbit/Pan/ZoomToFit 漫游与多帧动画截图。
+## 模块边界与现有实现
 
----
+依赖方向为 `apps → game → engine`，引擎内部为 `render / spatial → world → geometry / io → math → platform`。引擎不反向引用游戏层。平台层负责窗口、输入、计时、音频设备和上下文，绘制与 OpenGL 状态由渲染层管理。
 
-## 2. 目录分层、模块职责与依赖契约
+| 模块 | 当前职责与入口 |
+| --- | --- |
+| 平台与数学 | [Platform](engine/platform/Platform.h) 封装 SDL2。[LinearAlgebra](engine/math/LinearAlgebra.h) 与 [CayleyKlein](engine/math/CayleyKlein.h) 提供矩阵、曲率函数、标架、投影和斜近裁面。 |
+| 几何与文件 | [Primitives](engine/geometry/Primitives.h) 和 [ArchBuilder](engine/geometry/ArchBuilder.h) 生成基本体与带开口的墙体，输出 CPU 网格。[ObjCodec](engine/io/ObjCodec.h) 处理 OBJ/MTL，[Screenshot](engine/io/Screenshot.h) 编码 PNG。 |
+| 世界与空间 | [WorldState](engine/world/WorldState.h) 保存单元、门、实体、网格、材质和光源。[GeodesicRay](engine/spatial/GeodesicRay.cpp) 处理跨门拾取查询，[PortalSweep](engine/spatial/PortalSweep.cpp) 处理胶囊体移动、碰撞与过门。 |
+| 渲染 | [PortalPass](engine/render/PortalPass.cpp) 构造可见门树。[GlesRenderer](engine/render/GlesRenderer.cpp) 管理 GPU 资源、场景与门洞绘制、线框、叠层和帧缓冲读回。 |
+| 玩家与交互 | [PlayerController](game/player/PlayerController.cpp) 管理第一人称与轨道相机。[Carry](game/mechanics/Carry.cpp) 维护抓点和运输路径，[CarryGeometry](game/mechanics/CarryGeometry.cpp) 做截面、碰撞和支撑测试。 |
+| 子午台 | [Meridian](game/levels/Meridian.cpp) 建立六个平直单元，维护撤销和落水。室外 0 含[海堤与码头](game/levels/Harbour.cpp)、[取景庭](game/levels/Parallax.cpp)和[观象台](game/levels/Observatory.cpp)。[五室](game/levels/FiveRooms.cpp) 生成环路与外壳，[Masonry](game/levels/Masonry.h) 复用环庭的石作、金属和铺装。 |
+| 声音 | [HandlingSound](game/mechanics/HandlingSound.cpp) 从模拟完成后的主实体读事件。[Resonance](engine/platform/Resonance.cpp) 合成 24 kHz 单声道短音，送入 SDL2 队列。无声卡或禁音时不影响模拟。 |
+| 环庭 | [Solstice](game/levels/Solstice.cpp) 在同一个 K=0 单元建造门厅、两廊和跨水桥。[Heliograph](game/levels/Heliograph.cpp) 沿圆弧扫出有端盖与倒角的日晷。[RingCourt](game/levels/RingCourt.cpp) 管理铜栅扇、转柄、抓取反馈与落水恢复。 |
+| 原型与展示 | [PrologueLevels](game/levels/PrologueLevels.cpp) 构建两关并处理特定判定，[PerspectiveGrab](game/mechanics/PerspectiveGrab.cpp) 保留原强制透视。[ArchitectOverlay](game/workshop/ArchitectOverlay.cpp) 同时包含原型游玩提示和造物台界面。后者可以保留界面，旧版提示只在序幕入口显示。 |
 
-依赖方向严格遵循单向有向无环图：**`apps → game → engine`**；`engine` 内部遵循 **`render / spatial → world → geometry / io → math → platform`**，严禁 `engine` 反向引用任何 `game` 头文件。
+[主程序](apps/axiom_fold/main.cpp) 采集输入，按入口推进模拟。子午台按下抓取时先试上帧可见的目标，再处理同次轮询的转头和移动，之后求货物运动、落地与反馈。子午台和环庭第一人称提交空叠层。常规模拟步长为 1/60 秒。累积时间不足一步却收到转头、跳跃、抓放等即时输入时，消耗已累积的整段余时。固定步长 CPU 测试不能覆盖所有实际输入时序。
 
-```text
-AXIOMFOLD/
-├── CMakeLists.txt                  # 统一构建定义：axiom_engine, axiom_game, axiomfold, 单元测试集
-├── CMakePresets.json               # desktop-debug / desktop-release / trimui-release 三套标准预设
-├── cmake/                          # Zig 0.14.1 -> aarch64-linux-gnu.2.33 交叉编译工具链定义
-├── toolchains/tg4040-abi/          # 入库版本控制的开源 GLES/EGL/SDL2 头文件与 TG4040 精确符号清单
-├── scripts/                        # setup-toolchain.py / package-app.py / deploy-app.py
-├── package/                        # TrimUI Brick Pro 应用菜单描述 config.json 与启动器 launch.sh
-├── engine/
-│   ├── platform/                   # [M-Platform] SDL2 窗口、GLES3/2 上下文、双摇杆/按键映射、音频、RGB 灯环接口
-│   ├── math/                       # [M-Math] Vec/Mat/Quat、Cayley-Klein 连续曲率算子、M_K 正交化、斜视锥裁剪矩阵
-│   ├── geometry/                   # [M-Geom] 6 类基本体素、NURBS 曲面求值器、测地线自动细分器、墙-门-窗拓扑开洞器
-│   ├── io/                         # [M-IO] 零依赖 Wavefront OBJ+MTL 双向导入导出器、JSON 关卡加载、PNG 帧缓冲截图
-│   ├── world/                      # [M-World] 权威场景状态：Cell 曲率、实体池、材质参数、光源组件、关键帧/轨迹动画
-│   ├── spatial/                    # [M-Spatial] 多胞体门邻接图、跨界测地线射线查询、跨门扫掠胶囊体碰撞、视网膜缩放落点
-│   └── render/                     # [M-Render] VAO/VBO/Shader 管理、Single-FBO Stencil 门递归、跨门光照与 Shadow Map、线框/HUD
-├── game/
-│   ├── player/                     # [G-Player] 第一人称非欧控制器（自适应尺度/手性/曲率）与 Orbit/Pan/ZoomToFit 审视相机
-│   ├── mechanics/                  # [G-Mech] 强迫透视抓取器、视线坍缩检测器、曲率调谐器、测地线激光与手性棱镜锁
-│   ├── workshop/                   # [G-Workshop] 内置「公理造物台」交互层（体素/NURBS 生成、材质光源滑块、OBJ 导出、遥测面板）
-│   └── levels/                     # [G-Levels] 序幕 + 四幕 12 关程序化/数据驱动装配器与进度存档管理
-├── apps/
-│   └── axiom_fold/                 # 主程序入口 main.cpp、固定步长模拟与可变帧率渲染主循环
-├── assets/                         # GLSL ES 着色器、关卡描述 JSON、示例 OBJ 模型、点阵/SDF 字库与合成音效参数
-└── tests/                          # 纯 CPU 确定性单元测试（数学不变量、OBJ 往返一致性、跨门射线与碰撞回归测试）
-```
+## 必须保持的空间一致性
 
-### 模块接口与所有权速查表
+同一空间连接应当给出相容的视图、运动、碰撞与交互结果。例如透过小窗能看到并选中远处物体，身体却可能因开口过小而无法通过。检查这种差别时，要能追溯到同一开口和各自的几何条件。换算法时仍要验证这些关系。
 
-| 模块 ID | 核心头文件（规划） | 唯一职责与边界约束 |
-| :--- | :--- | :--- |
-| **`M-Math`** | `engine/math/CayleyKlein.h`<br/>`engine/math/LinearAlgebra.h` | 定义右手系（`+X` 右、`+Y` 上、`-Z` 观察前方）、列主序 `Mat4`、广义三角函数 `(c_k, s_k, sinc_k)`、指数映射 $\Phi_K$、测地平移 $T_K(\mathbf{u}, d)$、统一投影 $P_K$ 与 Lengyel 斜近裁面修正。**纯值类型无状态，CPU 侧标架运算用 `double`，输出渲染矩阵用 `float`。** |
-| **`M-Geom`** | `engine/geometry/Primitives.h`<br/>`engine/geometry/NurbsSurface.h`<br/>`engine/geometry/ArchBuilder.h`<br/>`engine/geometry/GeodesicTess.h` | 输出统一 CPU 网格结构 `MeshData`（含位置、切空间法线/切线、UV、预计算顶点 Cavity AO）。负责立方体/球/圆柱/圆锥/多面棱柱/多面棱台、Cox-de Boor NURBS 曲面、2.5D 墙体门窗开洞剖分及面向 $|K|>0$ 的最大边长阈值细分。 |
-| **`M-IO`** | `engine/io/ObjCodec.h`<br/>`engine/io/SceneSerializer.h`<br/>`engine/io/Screenshot.h` | 手写 `.obj + .mtl` 导入与导出（支持多子网格与材质绑定，零第三方模型库依赖）；场景 JSON 读写；`glReadPixels` 垂直翻转并编码输出 PNG。 |
-| **`M-World`** | `engine/world/WorldState.h`<br/>`engine/world/Animation.h` | 持有所有 `Cell`、`Entity`、`PortalEdge`、`Material`、`Light` 的紧凑句柄池（Flat Generational Arena）。每模拟步统一提交状态变更，供 `spatial` 与 `render` 只读消费。 |
-| **`M-Spatial`** | `engine/spatial/ManifoldGraph.h`<br/>`engine/spatial/GeodesicRay.h`<br/>`engine/spatial/PortalSweep.h` | 执行跨多层 Portal 及常曲率空间的精确射线投射（返回命中实体、测地总弧长 $d$、累积尺度 $S$ 与累积手性 $\sigma$）；执行跨门洞双侧几何联合裁剪的胶囊体扫掠碰撞与贴墙滑动。 |
-| **`M-Render`** | `engine/render/GlesRenderer.h`<br/>`engine/render/PortalPass.h` | **唯一允许调用 `GLES3/gl3.h` 的模块。** 负责可见门树裁剪、Single-FBO Stencil 递归绘制、$\mathbb{S}^3$ 对跖双通道叠加、跨门虚拟光源与单张 `512×512` 深度阴影图、程序化等距网格着色器与调试线框/HUD。 |
-| **`G-Player / Mech`** | `game/player/PlayerController.h`<br/>`game/mechanics/PerspectiveGrab.h`<br/>`game/mechanics/CurvatureDial.h` | 将双摇杆与肩键输入转化为移动意图、强迫透视缩放计算（$s' = s \cdot s_K(d')/s_K(d)$）、视线锁死拓扑切换及激光机关逻辑。 |
-| **`G-Workshop`** | `game/workshop/ArchitectOverlay.h` | 掌机/桌面通用的轻量级即时模式叠层 UI：一键切入 Orbit/Pan/ZoomToFit 相机，现场增删体素/NURBS/门窗、实时拖动材质与光源滑块、回放多帧动画并触发 OBJ 导出。 |
+当前 C++ 数据契约以 [WorldState.h](engine/world/WorldState.h) 为准。下列约定在现有实现中需要一起维护。
 
----
+- 右手系，`+X` 向右、`+Y` 向上、相机看向 `-Z`，`Mat4` 列主序。CPU 标架用双精度，上传渲染矩阵时转为单精度。
+- `Cell` 保存局部曲率和出边。`ManifoldPose` 用 `cell`、`frame`、正的 `uniformScale` 和 `parity` 表示位姿。当前 Cayley-Klein 表示使用 $M_K = \operatorname{diag}(K,K,K,1)$，等距标架满足 $F^T M_K F=M_K$。在 $K=0$ 时度规退化，还要单独保持欧氏旋转或反射的正交性。曲率过零不能出现除零或跳变。
+- `PortalEdge` 的两侧门框局部 `+Z` 分别朝各自房间内部。虚拟相机用 `V_next = V_curr * dstToSrcMatrix`，过门实体和射线用 `srcToDstMatrix`。位置与方向分别处理平移。检查双向门时应核对往返变换、尺度和手性。
+- 穿越时累乘 `scaleRatio` 和 `chiralityFlip`。当手性翻转，视图、控制方向、实体绕序和背面剔除要相容。现有渲染器按视图与实体的合成奇偶性选择 `glFrontFace(GL_CCW / GL_CW)`。这些代码尚不足以证明任意曲率或镜像下的整套交互正确。
 
-## 3. 核心数据结构契约（C++17 权威定义）
+子午台的 13 对双向连接包括四扇展窗、一道入口、五处内门和工坊三处开口。外部与五间房各自持有真实几何。窗和拱的实体厚度从接缝向本侧构造，门面和裁剪轮廓由同一个开口生成。房间关系和尺寸见[设计](GAME_DESIGN.md)。天窗是乳色采光顶，没有竖直传送门。
 
-以下契约是引擎各模块间解耦通信的锚点，所有空间计算围绕它们展开：
+[MeshResource](engine/world/WorldState.cpp) 在建网格和更新跨门片段时同步重算局部包围盒。每 12 个连续三角形另存一组边界和索引区间，保留三角形顺序。射线在物体局部系筛选。胶囊和搬运用线性部分的逐元素绝对值乘半尺寸，得到变换后的轴对齐范围，先排除无交集的组，再按原算法逐面求交。覆盖旋转、反射、非均匀尺度和动态切片的对照见 [MeshViews](tests/test_mesh_views.cpp)。
 
-```cpp
-namespace axiom {
+旧环庭仅两廊北端互接。两端朝南，洞宽 5.2 m 和 2.6 m，从东到西倍率 ½，逆行 ×2。用 `ArchBuilder` 导出圆拱开口。门厅低拱是普通实体几何。铺装的毫米级接缝与嵌条只参与绘制，地面碰撞使用连续底板。
 
-using CellId   = uint32_t;
-using EntityId = uint32_t;
-using PortalId = uint32_t;
+直立胶囊的轴段与按半径扩张的三角形求交，分别计算面、棱、顶点给出的竖直区间。水平运动按半径细分，遇阻沿切向滑动。只有落地且有可站立表面、抬升前后全身有净空时才辅助迈步。一次模拟更新共享 0.42 个原身米的上升额度，按当前尺度折算。下坡时沿接触面切向移动。过门附近同时查两侧几何，邻居三角形先裁到门后，避免外层建筑的背板堵住室内开口。穿越时两个球心都须在按半径内缩的凸开口内。当前按局部竖直方向处理，尚未验证任意倾斜重力。
 
-// 空间单元：既可是 K=0 的欧氏房间，也可是 K<0 双曲厅或 K>0 超球神龛
-struct Cell {
-    CellId id;
-    double curvatureK = 0.0;          // 连续曲率参数 K ∈ [-1.5, +1.5]，K=0 为标准欧氏空间
-    Vec3f ambientColor{0.14f, 0.16f, 0.20f};
-    Vec3f fogColor{0.06f, 0.07f, 0.09f};
-    float fogDensity = 0.04f;
-    std::vector<PortalId> outgoingPortals;
-    std::vector<EntityId> entities;
-};
+## 抓取、越界和放下
 
-// 实体在流形中的权威位姿：归属单元 + M_K 正交标架 + 局部均匀尺度 + 手性奇偶位
-struct ManifoldPose {
-    CellId cell = 0;
-    Mat4d frame = Mat4d::identity();  // 满足 frame^T * M_K * frame = M_K，第 4 列为齐次位置 p ∈ M_K
-    double uniformScale = 1.0;        // 经非等距缩放门或强迫透视改变后的物理尺度 s > 0
-    int parity = +1;                  // +1 正常右手系，-1 经莫比乌斯镜像门翻转后的左手系
-};
+- [射线](engine/spatial/GeodesicRay.h) 返回有序的 `portalPath`。子午台拾取最多穿两道门，距离按身体尺度折算并限制在 4.8–12 m。先试中心射线，落空后在 3.8° 内投影候选细边，再重投射线检查实际遮挡。已握住的点若被挡超过 0.24 秒就脱手。旧环庭的横轨由 `RingCourt` 单独处理。
+- 保留物体局部抓点和眼睛到物体中心的路径。眼睛过门改队首，货物中心过门改队尾，只约去互为逆边的一对。同两座房间之间的不同窗口不能互相约去。随身体变化按比例延续已有抓距，主动缩短后不自动伸回。转头只控制抓点，另有水平旋转与锁高。
+- 货物限定为直立、以中心为原点的有向盒。移动与转动按角点行程细分，用盒在门面上的实际截面试孔。在门两边把场景三角形裁到有效半空间与盒内，遇阻保留能走的分量。最多同时横跨一处开口，接触第二处会停。中心穿面才更新所属单元、标架和倍率。渲染、射线和玩家碰撞共用 [clipMesh](engine/geometry/MeshData.cpp) 生成的互补片段，保留属性和材质，不封切面。辅助片段可命中，但没有第二份可独立操作的状态。
+- 松手后竖直下落。将水平接触多边形顶点在物体局部平面上的方位排序，最大空角小于 π 表示中心在支撑凸包内部。没有转动惯量、自由翻倒或斜面静摩擦。失稳或跌落到 y < −2.5 m 时回到固定支撑，若被占据则暂时从可见与碰撞中移除。玩家跌至 y < −1.35 m，取最近一次脚边四向都落在可靠石面上的记录。可移动支撑不作回收点。撤销保留最近 16 次成功抓取前的玩家、落脚记录、货物及跨门状态。
 
-// 有向流形门连接边：T_src_from_dst 将目标单元局部坐标映射到源单元局部坐标
-struct PortalEdge {
-    PortalId id;
-    PortalId twinId;                  // 反向配对边 ID（单向门可为 INVALID_ID）
-    CellId srcCell;
-    CellId dstCell;
-    Mat4d srcFrame;                   // 源门框在 srcCell 中的标架 A（局部 +Z 朝门内法向，XY 为门面）
-    Mat4d dstFrame;                   // 目标门框在 dstCell 中的标架 B
-    Mat4d dstToSrcMatrix;             // 预计算跨界矩阵，用于虚拟相机 V_next = V_curr * dstToSrcMatrix
-    Vec2f halfExtents{1.0f, 1.5f};    // 矩形/拱形开口局部半宽高，附精确凸多边形顶点集用于裁剪
-    double scaleRatio = 1.0;          // 穿过该门时施加的尺度倍率 s
-    int chiralityFlip = +1;           // +1 保向门，-1 莫比乌斯镜像翻转门
-    bool active = true;               // 可由「视线坍缩机关」在运行时动态开关或改接 dstCell
-};
+结构线稿复用相同的实体、门树、深度和模板。首次在线稿模式绘制该版本的网格时，按端点位置识别共边，保留边界和相邻面法线夹角大于约 26° 的折边；绘制时淡化材质，再对线段做深度测试。光滑面的视角相关轮廓没有单独提取。旧版三角线框仍在展示入口。
 
-} // namespace axiom
-```
+## 《蚀·落款》的空间和三种画法
 
----
+[关卡](game/levels/Eclipse.cpp)在原先的[城市和观台](game/levels/EclipseCity.cpp)外接出一整圈。[连接表](game/levels/Colophon.cpp)与[通用开口](game/levels/PrintBuilder.cpp)共建 11 个平直单元、12 对可走接缝和 3 对有高窗台的透窗。行走单元都以局部 +Y 向上。门框取向由两侧向内法线、脚点和净空决定。[PortalSweep](engine/spatial/PortalSweep.cpp)和第一人称控制器沿同一变换送过身体、速度和视线。四次改变上下方向的接缝均藏在有厚度的廊里，无附加镜头动画。
 
-## 4. PowerVR Rogue GE8300 渲染管线与七条优化红线
+- [外廊](game/levels/FrameWalks.cpp)通过 [PrintChart::toCity](engine/render/Illustration.h)嵌回同一座城。以观台向前为 −Z，右框局部上方向为 −X，上沿和桥腹为 −Y，左框为 +X，台背回到 +Y。旧参考立面在建网格时把 Z 取反。57 级台阶共用四段连续支撑面，沿第 7、41、51 级分段，踏鼻和脚底最多相距一级。转角、窗台和栏杆有碰撞。
+- [白庭](game/levels/WhiteCourt.cpp)的外立面有一扇门和三组高窗。内环 A 到 E 每步都是平面转向，可从 A 直达 E。[分桥](game/levels/SplitBridge.cpp)中近台与远桥轴线到窗前观察线的距离约 12 和 34 米。端点横坐标 0.18 与 −0.10 米，中心重叠约 1.03°。侧移在同一单元产生视差。两路在下层会合，过拱、登梯再上桥。
+- 方门是唯一一份可动网格。桥腹局部铰轴 (15.2, 0, −1.79) 对应城市 (15.2, 6.85, −44.21)，边长 3.80 米，厚 0.128 米。双面金边、外壁、菱孔内壁都有三角形。绕局部 Y 转 −θ，0 ≤ θ ≤ π/2。按住时每秒 1.04 弧度，离轴水平距离 5.5 米内可从两侧操作。门下缘在迈步高度内是整板，故用胶囊半径到板平面矩形的距离约束扫掠，每次远端位移不超过 4 毫米，留 6 毫米余量。接触时允许分离。门角跨区保留，R 清零。碰撞、近看与远看均取该实体的变换。
+- [声音](game/levels/EclipseSound.cpp)从脚程、单元、位置及实际门角变化驱动风、振翅、幡声、脚步、低鸣和轴响。通过 [Resonance](engine/platform/Resonance.h)混入 24 kHz 单声道，可静音。声响不改变空间或操作。
 
-TrimUI Brick Pro 的 GPU 为 **PowerVR Rogue GE8300**（`1024×768@60Hz`，共享 `998 MB` LPDDR3）。任何提交到 `engine/render` 的代码必须遵守以下硬件铁律：
+[GlesRenderer](engine/render/GlesRenderer.cpp)按需启用 GLES 3 插画路径。每个视点按 `toCity` 绘制同一批外景实体，内室复用模板门递归、裁剪框和目标门平面裁剪。上沿的塔门也可从侧廊隔空看入。门内保留实体在原透视投影下的最近深度，退出递归只恢复模板。原生尺寸的附件是 RGBA8 法线与颜料、D24S8 深度模板和 R8 视点序号。最后按该序号和各视点的裁剪框重建射线与最近点。[顶点着色器](assets/shaders/print.vert)驱动幡和鸟，布纹覆盖率写入[材质通道](assets/shaders/print.frag)。
 
-1. **红线 1 — 严禁使用多层离屏 RTT 渲染常规传送门**：
-   所有可见传送门必须在默认帧缓冲的**同一个 Render Pass** 内通过 `GL_DEPTH24_STENCIL8` 模板递归完成，确保片上 Tile SRAM 不发生中途 DRAM 写回。
-2. **红线 2 — 严禁在不透明几何体的 Fragment Shader 中使用 `discard` 或写 `gl_FragDepth`**：
-   这两项操作会强制关闭 PowerVR 硬件 **HSR（Hidden Surface Removal）** 导致像素填充率暴跌。门平面裁剪一律采用 **Lengyel 齐次斜视锥近裁面矩阵修正**在顶点裁剪阶段完成；弯曲空间深度直接依赖 `P_K` 齐次线性单调深度，绝不逐像素改写深度。
-3. **红线 3 — 帧末显式丢弃片上深度与模板附件**：
-   在每帧主渲染结束、调用 `SDL_GL_SwapWindow` **之前**，在 OpenGL ES 3.0 上下文调用：
-   ```cpp
-   const GLenum attachments[2] = {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT};
-   glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments); // 默认 FBO 使用 GL_DEPTH / GL_STENCIL
-   ```
-   告知 TBDR 驱动无需将 `1024×768×4B` 的深度模板缓冲刷回主存，立省约 **`180 MB/s`** 内存写带宽！
-4. **红线 4 — 紧包围盒 `glScissor` + 递归预算门控**：
-   每层子门投影到屏幕求二维 AABB 并与父级裁剪框取交集调用 `glScissor`。交集面积 `< 16 px²` 立即剪枝；掌机默认最大递归深度 `maxPortalDepth = 3`（周期天井/镜廊特写关上限 `4`），超限门面直接绘制目标房间雾色封底。
-5. **红线 5 — 片上门框多边形深度重置（零中途 `glClear`）**：
-   深入 `d+1` 层前，以 `glStencilFunc(GL_EQUAL, d+1, 0xFF)`、`glDepthFunc(GL_ALWAYS)`、`glColorMask(0,0,0,0)` 绘制门面多边形并令顶点输出 `z_ndc = +1.0`，纯在 Tile 寄存器内清空门洞深度；退栈回 `d` 层时再绘一次门面多边形写回真实父级深度并 `GL_DECR` 恢复模板值。
-6. **红线 6 — 双曲大坐标单元重归零（Chart Rebasing）**：
-   当双曲空间（$K < 0$）内的实体距所属单元原点测地距离 $d > 2.5$（即 $w = \cosh(\sqrt{-K}d) > 6.1$）且跨越邻接单元边界面时，立即将其 `frame` 左乘跨界等距矩阵重归零到新单元中心附近，彻底杜绝 `float32` 顶点上传时的指数精度丢失。
-7. **红线 7 — 同屏批次与阴影预算硬指标**：
-   - 全场景（含所有可见递归门内副本）每帧总 Draw Call **`≤ 120`**，提交总三角形数 **`≤ 80,000`**；
-   - 实时阴影仅对当前激活的 1 盏主焦点光源启用单张 `512×512` 深度纹理（`GL_DEPTH_COMPONENT16` + 硬件/2-tap PCF），其余静态房间立体感由构建期计算的**顶点转角环境光遮蔽（Cavity Vertex AO）**与解析等距网格着色器承担。
+[合版](assets/shaders/plate.frag)判断眼点至命中点的线段是否先穿过框口。观台的日夜分界在深窗台背后 z = −11.24，−12.32 < x < 14.32，−13.15 < y < 14.32。夜侧回看则由正框和西侧大拱露出白昼。外城沿世界方向投影到 z = −1，日轮圆心 (0.211, 0.021)，半径 0.118。近物依深度遮挡。白庭与 E 有各自固定在当地空间的天空，E 的圆心为 (0, −0.029)，半径 0.158。V 和方括号只换整景着色。统一垂直视场为 2 atan(1/1.984)，近远面 0.09 和 265 米。
 
----
+单采样，中心和四邻取深度及材质，世界排线按屏幕导数衰减，细金线在运动中仍有走样。D16 静态日影按需复用，观台 1536²，白庭和 E 各 1024²，A 到 D 各 512²，原始深度约 10.5 MiB。外廊共用观台光图，另接的高架、活动门、幡和飞鸟不进入这张图。庭中低鸟另按光向投影到平地。模板递归和多附件的代价仍要上机测量。
 
-## 5. 主循环时序与确定性模拟步
+验证见[台阶往返](tests/test_eclipse.cpp)、[整圈与逆走](tests/test_colophon.cpp)、[桌面画面与测量条件](build/signature/README.md)。`AXIOM_ECLIPSE_TRACE=1` 在插画入口向标准错误写出当前姿态、门角、画法和接地状态，供窗口键鼠验证使用。
 
-```text
-while (running) {
-    1. Platform::PollEvents()          // 采集双霍尔摇杆、按键、窗口尺寸与热键（FN+R1 截图、SELECT+L1 造物台）
-    2. while (accumulator >= dt_fixed = 1/60s) {
-           Player::StepIntent()        // 处理移动、视角、视线锁定、L2/R2 曲率平滑插值
-           Mechanics::StepWorld()      // 更新强迫透视抓持尺度、激光测地线求交、动态拓扑门开关、关键帧动画
-           Spatial::ResolveSweeps()    // 跨门扫掠胶囊体碰撞响应 + 单元过界归属切换 + M_K 正交化防漂移
-       }
-    3. Render::BuildPortalTree()       // 从相机所在 Cell 出发 DFS 裁剪可见门树，生成排序后的 RenderView 节点数组
-    4. Render::ExecuteShadowPass()     // （可选）512x512 焦点光源深度图更新
-    5. Render::ExecuteMainTbdrPass()   // 单一默认 FBO：递归 Stencil+Scissor+Oblique 绘制 + S^3 对跖通道 + 激光光束
-    6. Workshop::RenderOverlay()       // 绘制准星/极简 HUD 或「公理造物台」交互面板与性能遥测曲线
-    7. Render::InvalidateDepthStencil() & Platform::SwapBuffers()
-}
-```
+## 《蚀·落款》新版的双面桥
 
----
+`--eclipse-walk` 与 `--eclipse` 共用 [Eclipse](game/levels/Eclipse.cpp) 的控制、计时、音频和印版管线。两个入口都可设 `AXIOM_ECLIPSE_TRACE=1` 记录窗口状态。新版垂直视场为 2 atan(1/1.62)。[Crossing](game/levels/Crossing.cpp) 只装入新版的 13 个单元，共 15 对通路和 4 对有高窗台的视口。过口使用同一套门框矩阵、第一人称速度和视线传递。两座桥分别有一个共用外景，按 `PrintChart::city` 分组提交几何。室内仍按模板和深度穿门看向相邻单元。
 
-## 6. 效果驱动的渐进式演进里程碑（M0 – M3）
+- [白桥](game/levels/WhiteBridge.cpp)的上、侧、下三处以局部 +Y 行走。映入白庭后，侧廊的上方向是绕 Y 轴 0.70 弧度的 +X，桥腹的上方向是 −Y。桥厚 1.15 米。塔、旗和铜箍没有随视角换景。天光沿日向投到水平面，令两轴为 x − y·sx/sy、z − y·sz/sy，高度决定遮挡顺序，檐影与影图列对齐。桥底另有柔和的反向天光。
+- [水院和侧塔](game/levels/PoolWalk.cpp)在 z = −8 的门洞前后按有限线段求交选版。门洞中心 (−5.8, 2)，半宽 2.14、半高 2.32 米。隔门看脚下、回看水院或隔第五室的窗看白桥，各自使用命中的那台虚拟相机的坐标。白桥、水院各用一张 1280²，五室各 384²，夜桥与白廊共用 1024² 的 D16 静态影图，合计约 9.7 MiB。活动门、幡和鸟不烘入影图。昼夜都只做一次原生分辨率的四邻描边。
+- [长窗和夜桥](game/levels/NightBridge.cpp)中，亮廊分界在 z = 2.5，日轮要求先穿过 z = −3.53 的长窗，且命中点 z < −8.9。沿 −Z 投影的圆心斜率 (0.112, −0.039)，半径 0.161。两桥轴线在 z = −12、−34。相同视线的最近点由深度给出，画法键不写入世界状态。夜桥换向时，上方向依次为 +Y、(0.6, 0, −0.8)、−Y、+Z、+Y。
+- 门沿用[旧门的扫掠和四边网格](game/levels/Colophon.cpp)，铰轴映入夜城后为 (3.2, 1.04, −32.21)。这次沿 +X 行进，门绕局部 Y 转 +θ，宽 3.8 米，菱孔中心高 1.726 米，半对角线 1.121 米。门前后都有磨亮的推板。身体挨到门面且向里走时，以法向期望速度除以有效力臂求角速度，限幅 1.55 rad/s。失去接触、松手或退开不再施力。手动开合沿用旧版范围，扫掠阻挡同时适用于两种输入。
+- [通用梯段](game/levels/PrintBuilder.cpp)把可见踏步铺在连续支撑面上。为避免逆走时斜面和平台交线上一帧失去支撑，[PortalSweep](engine/spatial/PortalSweep.cpp) 在支撑高度相同到 1e−7 时优先选倾斜的可走面法向。[步行测试](tests/test_crossing.cpp)与旧环程共用[路线工具](tests/EclipseRoute.h)，检验正反向步行、捷径、侧室、门角、挤压和跨缝传递。[本地验证记录](build/crossing/README.md)区分正式窗口输入、控制器逐步输入和定点渲染。
 
-遵循“由具体游戏奇观驱动引擎能力生长”的迭代路径，分为四个可独立验证的里程碑：
+## 掌机渲染与测量
 
-| 里程碑 | 引擎核心能力交付 | 游戏与造物台可玩验证闭环 |
-| :--- | :--- | :--- |
-| **M0（已就绪）** | 便携双端构建链（桌面 GLES + TG4040 AArch64 链接桩）、无奇点 Cayley-Klein 4D 数学核与不变量测试集 | 桌面与掌机打包部署链路闭环 |
-| **M1（已就绪）** | `WorldState`、6 类基本体素、墙-门-窗开洞器 `ArchBuilder`、手写 OBJ+MTL 双向编解码、基础 GLES 程序化度规网格材质与单层 Stencil Portal | **序幕第 0-1 / 0-2 关可玩**：实现视网膜锁死强迫透视抓取、隔窗取碑架桥、Orbit/FPS 相机切换与实机截图 |
-| **M2** | 多层 Single-FBO Stencil+Scissor+Oblique 递归门（含 $\text{Sim}(3)$ 缩放、莫比乌斯 `CW/CCW` 手性翻转、Portal Pocket）、跨门扫掠胶囊体碰撞、跨门虚拟光源与 Shadow Map | **第一幕 & 第二幕全部可玩**：五象限方柱、视线坍缩窗、无尽环面天井、阿基米德套娃与莫比乌斯左手钥匙走廊 |
-| **M3** | $K \in [-1, +1]$ 连续曲率光栅管线、测地线自动细分、$\mathbb{S}^3$ 对跖环视双通道、CPU 测地线激光、NURBS 穹顶求值器与多帧动画回放 | **第三幕 & 第四幕合龙 + 内置「公理造物台」完备**：双曲平行光分束、双曲指数巨人、超球看见后背开炮、终局五公设圣殿与掌机 60 FPS 压测 |
+子午台和环庭使用日光、顶点环境遮蔽、远山和海雾。GLES 3 为平直单元缓存[日光投影](engine/render/SunShadow.h)。子午台室外用 1536²、五室各用 512² 的 D16 贴图，合计原始深度数据 7 MiB，按静态投影物的网格版本、变换和太阳方向复用。货物、移动栅扇、转柄和远景不进入静态图。附近朝上表面另用最多三个货物包围盒估算接触影。通过门看见的是目标处自身的阴影，没有模拟光线穿门。外部着色器和编译时嵌入的后备源码来自同一份 GLSL。[GPU 顶点](engine/render/DrawMesh.h) 含位置、法线、UV、AO 和材质索引，共 40 字节。满足条件的网格使用 16 项调色板合并绘制。共用顶点跨材质、玻璃、海面等回退到分段路径。视锥与门洞裁剪范围排除不可见批次。
+
+主场景路径针对 PowerVR 的分块延迟渲染（TBDR）。[可见门树](engine/render/PortalPass.cpp) 在齐次空间按父级实际凸开口裁剪，向外留半像素，裁剪框再留一像素。近处同级门严格覆盖才剔除。根层门洞跨近裁面时拆成两片，仅近侧深度钳到 −1。渲染器在默认帧缓冲内执行以下操作。
+
+1. 在 `glScissor` 范围内，对通过父级深度测试的门洞像素递增模板值。
+2. 在子级模板覆盖区重置深度并填入目标背景。
+3. 使用虚拟相机和斜近裁面绘制目标房间，递归处理子门。
+4. 恢复父级门面深度与模板值。整帧完成后，GLES 3 路径在交换前用 `glInvalidateFramebuffer` 丢弃不再使用的 `GL_DEPTH` 和 `GL_STENCIL`。
+
+这条路径旨在减少中间渲染目标切换和附件写回。不透明着色器优先避免 `discard` 和写入 `gl_FragDepth`，以减少干扰硬件隐面消除的风险。替代方案可以比较，但需同时检查门边遮挡、贴近和穿越时的连续性、嵌套门状态恢复以及真机开销。
+
+子午台最大门深度 4，历史入口 2。非空的小门保留，深度上限之外不再展开。针对熏晶框，距框中心 6 倍框尺度以内，借模板第 7 位标记可见镜面，以 `GL_GREATER` 描出镜后同单元碰撞网格的宽顶面。筛选条件是局部法线 y ≥ 0.80、三角形内切圆半径 ≥ 0.12。距眼 12.8–16 m、高差 0.95–1.42 m 渐隐。无路径编号或可达性查询，细杆与狭长三角形也可能被略去。镜框不改变空间连接。
+
+曾考虑的每帧 120 次绘制和 8 万个三角形、单张 512×512 阴影图只可作对照实验的起点。它们不是硬件上限，也没有共同达标的实测记录。
+
+掌机原生分辨率下以 60 FPS（每帧约 16.7 ms）为待测目标。比较方案时记录设备、构建版本、分辨率、场景、视点、可见门层数与帧时间波动。绘制次数、三角形数可帮助解释瓶颈，桌面帧率和交叉编译结果无法替代掌机测量。
+
+数学推导和待研究的方案见 [RESEARCH.md](RESEARCH.md)。历史 M0、M1 证据见 [NEXT_SESSION.md](NEXT_SESSION.md)，后续实现顺序随玩法探索决定。

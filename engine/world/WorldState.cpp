@@ -53,12 +53,35 @@ CellId WorldState::addCell(const std::string& name, double curvatureK) {
     return c.id;
 }
 
+void MeshResource::recomputeBounds() {
+    localBounds = data.computeBounds();
+    ranges.clear();
+    constexpr size_t stride = 12 * 3; // One box per range on a run of stone blocks.
+    const size_t count = data.indices.size() / 3 * 3;
+    ranges.reserve((count + stride - 1) / stride);
+    for (size_t i = 0; i < count; i += stride) {
+        const size_t end = std::min(count, i + stride);
+        math::AABB bounds;
+        for (size_t k = i; k < end; ++k)
+            bounds.expand(data.vertices.at(data.indices[k]).position);
+        // A ray grazing an edge is admitted with a small barycentric
+        // tolerance. Never cull a range more tightly than that test.
+        const Vec3f pad = (bounds.max - bounds.min) * 4.e-6f + Vec3f{1.e-6f,1.e-6f,1.e-6f};
+        bounds.min = bounds.min - pad;
+        bounds.max = bounds.max + pad;
+        ranges.push_back({bounds, uint32_t(i), uint32_t(end)});
+    }
+}
+
 MeshId WorldState::addMesh(const std::string& name, geometry::MeshData meshData) {
     MeshResource res{};
     res.id = static_cast<MeshId>(meshes.size());
     res.name = name;
-    res.localBounds = meshData.computeBounds();
+    // Release spare construction capacity once, not on every animated cut.
+    meshData.vertices.shrink_to_fit();
+    meshData.indices.shrink_to_fit();
     res.data = std::move(meshData);
+    res.recomputeBounds();
     res.generation = ++nextMeshGeneration_;
     meshes.push_back(std::move(res));
     return static_cast<MeshId>(meshes.size() - 1);
@@ -69,8 +92,8 @@ void WorldState::updateMesh(MeshId id, geometry::MeshData newMeshData) {
         return;
     }
     MeshResource& res = meshes[id];
-    res.localBounds = newMeshData.computeBounds();
     res.data = std::move(newMeshData);
+    res.recomputeBounds();
     res.generation = ++nextMeshGeneration_;
 }
 
